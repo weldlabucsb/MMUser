@@ -7,9 +7,9 @@ kpp = loadVar(dataPath,"kpp");
 % kpp.ClearKpDataset; %Run if suspecting that incorrect waveforms are being
 % %retrieved. Should Use IsGuessUsingOldData=false
 kpp.RampTime = 10e-3;
-kpp.IsInverted = true;
-kpp.InitialDepth = 16;
-V0=8;
+kpp.IsInverted = false;
+kpp.InitialDepth = 20;
+V0=10;
 
 
 kpp.IsGuessUsingOldData = false; %somewhat out of date, code now determines if old data available
@@ -24,7 +24,7 @@ kpp.DelayTimeEstimated = [2.8,2.9]*1e-6;
 kpp.measureDelay
 
 kpp.IsUseCorrection=1;
-kpp.CorrFactor =  [0.955876, 0.910585];
+kpp.CorrFactor =  [0.947931, 0.911429];
 
 kpp.IsUseGenDatabase=0;
 kpp.AlphaMaximum=60; % this corresponds to the hw_alpha variable, which is beta dependent. 
@@ -38,20 +38,22 @@ kpp.IsOverride= true;  % 1= using alpha & freq override list   0 = using phase d
 % kpp.FrequencyListOverride=linspace(16e3, 480e3, 10);
 % kpp.FrequencyListOverride= [550e3, 1.4e6, 2.4e6]; %usual fmod list
 % kpp.AlphaListOverride=linspace(0.5, 8, 10); %pts for fine alpha scan
-% kpp.AlphaListOverride=10;
-kpp.AlphaListOverride=linspace(8,75,20);
+kpp.AlphaListOverride=60;
+%kpp.AlphaListOverride=linspace(8,75,20);
 kpp.FrequencyListOverride=2.4e6;
 % kpp.AlphaListOverride=60;
 kpp.getKpRampData(V0);
 kpp.setHardware
 kpp.setHardware
 kpp.IsGuessUsingOldData = false;
-kpp.ErrorThreshold = 0.003;
+kpp.ErrorThreshold = 0.004;
 kpp.IsNormalizeError = true;
 kpp.getKpModData(V0);
 
+% kpp.setHardware
+% kpp.setHardware
 % kpp.IsInverted = false;
-% kpp.getKpRampData(V0);
+% % kpp.getKpRampData(V0);
 % kpp.setHardware
 % kpp.setHardware
 % kpp.getKpModData(V0);
