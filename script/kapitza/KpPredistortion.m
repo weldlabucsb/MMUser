@@ -47,6 +47,16 @@ classdef KpPredistortion < handle
         IsUseCorrection = 0 %Allows the use of a correction factor for the two lattices to account for differences between KD and AM Spec
         CorrFactor = [0.944, 1.25] % Guess for correction based on AM spectroscopy
         IsUseGenDatabase = 0; %Argument to allow saving and retrieving from an alternative dataset that saves and retrieves from a dataset with arguments that depend not on phase diagram parameters but generic parameters regarding the ramptimes, start and stop values, modulation depths and frequencies, and so on.
+        IsFilterError = true % (NEW) Low-pass the scope trace (zero-phase Butterworth at ErrorFilterFreq) before computing the error and the ILC update in mod/reference training. Removes scope noise above the photodiode bandwidth.
+        ErrorFilterFreq = 15e6 % (NEW) Cutoff [Hz] for IsFilterError. Keep well above the highest harmonic you care about (5 x 2.4 MHz = 12 MHz).
+        EdgeTime = 2e-6 % (NEW) Mod/reference training: time at each end of the record left out of the error, and for mod refilled with the periodic waveform from the interior after each update, so turn-on/turn-off spikes neither drive the ILC nor inflate the error. 0 = previous behaviour (only IgnoredTime left out of the error).
+        IsAdaptiveGain = true % (NEW) Mod training: after the first shot of each point, set the ILC gain from the measured response at the modulation frequency, P = AdaptiveGainTarget / g (limited to AdaptiveGainLimits). false = fixed gain 0.3 as before.
+        AdaptiveGainTarget = 0.8 % (NEW) Desired fraction of the error removed per iteration (P*g). 1 = full correction; 0.8 leaves margin for harmonics, noise and the AOM nonlinearity.
+        AdaptiveGainLimits = [0.15 1.2] % (NEW) Allowed range for the adaptive gain P
+        PlotEvery = 1 % (NEW) Update the training plots every N iterations (1 = every iteration, as before; 0 = no plots). Plotting is a noticeable part of each iteration.
+        IsSaveErrorHistory = false % (NEW) Store the error of every iteration with each trained mod waveform (for gain/convergence analysis). Off: only the best error is stored.
+        NPatience = 8 % (NEW) Stop training a channel when its best error hasn't improved for this many iterations (it has hit the noise floor). The best measured waveform is what gets saved.
+        IsAlignBeamTiming = true % (NEW) In predictKpMod, shift KP1's modulation so it lines up in time with KP2, using the scope alignment delays recorded when that waveform was trained. Waveforms trained before this was added carry no record and are left unshifted.
 
     end
 
@@ -73,6 +83,12 @@ classdef KpPredistortion < handle
         MainAwgAddress2 = "TCPIP::172.16.0.0::inst0";
         PulseAwgAddress = "TCPIP0::172.16.0.4::inst0::INSTR"
         ScopeAddress = "TCPIP0::172.16.0.7::inst0::INSTR"
+    end
+
+    properties (Transient)
+        % (NEW) Set by the training GUI while training runs; never saved with the object
+        IsStopRequested = false % stop after the grid point currently training (completed points are saved)
+        ProgressFcn = [] % called with a struct after each trained grid point
     end
 
     properties (Dependent)
@@ -307,7 +323,7 @@ classdef KpPredistortion < handle
 
         function getKpModData(obj,V0)
             disp('ILC: gathering control voltage data under KP constraints...')
-            tic;
+            tStart = tic; % own stopwatch: plain tic/toc is shared and gets restarted by other code (e.g. instrument drivers)
             %% Set parameters
             obj.setScopeSine
             pause(2);
@@ -323,7 +339,7 @@ classdef KpPredistortion < handle
             for chIdx = 1:obj.NChannel
                 rampCalib{chIdx} = loadVar("LatticeCalib.mat","KP" + chIdx + "Pd2Keysight");
             end
-            ignoredPoints = obj.NIgnoredSample;
+            ignoredPoints = max(obj.NIgnoredSample, round(obj.EdgeTime * obj.SamplingRateAwg)); % (NEW) edge window, see EdgeTime
             awgSr = obj.SamplingRateAwg;
 
             %% Training parameters
@@ -334,6 +350,7 @@ classdef KpPredistortion < handle
             eth0 = obj.ErrorThreshold;
 
             %% Main loop
+            isStopAll = false; % (NEW) set when a stop after the current grid point was requested
             for vv = 1:numel(V0)
                 V0Target = obj.getInitialDepthTarget(V0(vv));
                 if obj.IsOverride
@@ -355,6 +372,8 @@ classdef KpPredistortion < handle
                         % end
                         nIter = nIter0;
                         P = PFunc(fList(ff)) * ones(1,obj.NChannel);
+                        gEst = nan(1,obj.NChannel);   % (NEW) measured response at f [ML units per AWG V]
+                        pAdapt = P;                   % (NEW) gain chosen from the first shot
                         % if fList(ff) >= 1.8e6
                         %     eth = eth0 * 1.6;
                         % else
@@ -402,6 +421,11 @@ classdef KpPredistortion < handle
                         %% Perform training
                         errorHistory = cell(1,obj.NChannel);
                         isConverged = zeros(1,obj.NChannel);
+                        % (NEW) best measured shot per channel: its waveform and scope trace are what get saved
+                        bestErr = inf(1,obj.NChannel);
+                        bestIter = zeros(1,obj.NChannel);
+                        bestControlWfl = controlWfl;
+                        bestTrace = cell(1,obj.NChannel);
                         
                         for kk = 1:nIter
                             if all(isConverged)
@@ -425,37 +449,56 @@ classdef KpPredistortion < handle
                                 %% Update control voltage from error signal
                                 tList = targetWf{chIdx}.StartTime : targetWf{chIdx}.TimeStep : targetWf{chIdx}.EndTime;
                                 [controlMl,targetMl,scopeMl] = obj.processData(chIdx,targetWf{chIdx},laserPower(chIdx),false,false,false);
+                                scopeMlRaw = scopeMl;                      % (NEW) unfiltered, for the saved trace
+                                scopeMl = obj.filterScope(scopeMl,awgSr);  % (NEW) optional low-pass (IsFilterError) before error and update
                                 controlMl = obj.mlWf2realWf(controlMl);
                                 errorHistory{chIdx}(kk) = obj.computeErrorRaw(...
                                     scopeMl(ignoredPoints+1:end - ignoredPoints),...
                                     targetMl(ignoredPoints+1:end - ignoredPoints),...
                                     obj.realScope2MlScope(chIdx,targetWf{chIdx}.Offset,laserPower(chIdx))+1);
+                                if errorHistory{chIdx}(kk) < bestErr(chIdx)    % (NEW) remember the best measured shot
+                                    bestErr(chIdx) = errorHistory{chIdx}(kk);
+                                    bestIter(chIdx) = kk;
+                                    bestControlWfl{chIdx} = controlWfl{chIdx}; % the waveform just measured
+                                    bestTrace{chIdx} = obj.mlScope2realScope(chIdx,scopeMlRaw,laserPower(chIdx));
+                                end
+                                if kk == 1 && obj.IsAdaptiveGain   % (NEW) gain from this point's measured response
+                                    gEst(chIdx) = obj.responseAtFrequency(controlMl,scopeMl,tList,fList(ff),ignoredPoints);
+                                    if isfinite(gEst(chIdx)) && gEst(chIdx) > 0
+                                        P(chIdx) = min(max(obj.AdaptiveGainTarget / gEst(chIdx), ...
+                                            obj.AdaptiveGainLimits(1)), obj.AdaptiveGainLimits(end));
+                                    end
+                                    pAdapt(chIdx) = P(chIdx);
+                                end
                                 controlMl = controlMl + P(chIdx) * (targetMl - scopeMl);
                                 controlMl = lowpass(controlMl, lowPassFreq, awgSr);
                                 controlMl = max(min(controlMl, obj.VoltageRange(2)), obj.VoltageRange(1));
+                                controlMl = obj.periodicEdgeFill(controlMl, fList(ff), awgSr); % (NEW) edges = periodic interior
                                 controlWf = InterpolatedWaveform(duration = targetWf{chIdx}.Duration,samplingRate=awgSr);
                                 controlWf.TimeData = tList;
                                 controlWf.SampleData = controlMl;
                                 controlWfl{chIdx} = WaveformList("1",waveformOrigin={controlWf},samplingRate=awgSr);
 
                                 %% Visualization
-                                figure(3523+chIdx)
-                                subplot(2,1,1);
-                                plot(tList*1e6, obj.mlScope2realScope(chIdx,targetMl,laserPower(chIdx)), 'k--', 'LineWidth', 1.5); hold on;
-                                plot(tList*1e6, obj.mlScope2realScope(chIdx,scopeMl,laserPower(chIdx)), 'r', 'LineWidth', 1); hold off;
-                                title(sprintf(['KP',num2str(chIdx),', Iteration %d: Target vs Measured Output'], kk));
-                                xlabel('Time (us)'); ylabel('Voltage (V)');
-                                legend('Target', 'Measured');
+                                if obj.isPlotIteration(kk) % (NEW) PlotEvery
+                                    obj.selectFigure(3523+chIdx); % (NEW) select without raising the window
+                                    subplot(2,1,1);
+                                    plot(tList*1e6, obj.mlScope2realScope(chIdx,targetMl,laserPower(chIdx)), 'k--', 'LineWidth', 1.5); hold on;
+                                    plot(tList*1e6, obj.mlScope2realScope(chIdx,scopeMl,laserPower(chIdx)), 'r', 'LineWidth', 1);
+                                    xe = tList([ignoredPoints+1, end-ignoredPoints])*1e6; yl = ylim; % (NEW) error window
+                                    plot([xe(1) xe(1) NaN xe(2) xe(2)], [yl NaN yl], 'k:', 'HandleVisibility', 'off'); hold off;
+                                    title(sprintf(['KP',num2str(chIdx),', Iteration %d: Target vs Measured Output'], kk));
+                                    xlabel('Time (us)'); ylabel('Voltage (V)');
+                                    legend('Target', 'Measured');
 
-                                subplot(2,1,2);
-                                semilogy(1:kk, errorHistory{chIdx}(1:kk), '-o', 'LineWidth', 1.5);
-                                title('RMS Error Convergence');
-                                xlabel('Iteration'); ylabel('Normalized RMS Error');
-                                grid on;
+                                    subplot(2,1,2);
+                                    semilogy(1:kk, errorHistory{chIdx}(1:kk), '-o', 'LineWidth', 1.5);
+                                    title('RMS Error Convergence');
+                                    xlabel('Iteration'); ylabel('Normalized RMS Error');
+                                    grid on;
 
-                                drawnow ;
-
-                                lastwaveform{chIdx}=obj.mlScope2realScope(chIdx,scopeMl,laserPower(chIdx));
+                                    drawnow ;
+                                end
 
                                 %% Check if this channel is converged
                                 if errorHistory{chIdx}(kk) < eth0
@@ -467,8 +510,28 @@ classdef KpPredistortion < handle
                                         isConverged(chIdx) = 1;
                                     end
                                 end
+                                if kk - bestIter(chIdx) >= obj.NPatience   % (NEW) noise floor: no new best for NPatience shots
+                                    isConverged(chIdx) = 1;
+                                end
                             end
                         end
+                        %% (NEW) Beam timing record for this training point
+                        % Scope alignment delays the ILC used for each channel. The trained
+                        % light follows its target delayed by exactly this amount, so the
+                        % KP1-KP2 difference is the timing mismatch predictKpMod removes later.
+                        scopeSr = obj.Scope.SamplingRate;
+                        nAlign = zeros(1,obj.NChannel);
+                        for chIdx = 1:obj.NChannel
+                            nAlign(chIdx) = obj.alignDelaySamples(chIdx,targetWf{chIdx},scopeSr);
+                        end
+                        beamTiming = NaN; % KP1-KP2 timing measured on the raw scope traces of the last shot
+                        try
+                            beamTiming = obj.measureBeamTiming(fList(ff),nAlign,...
+                                round(targetWf{1}.Duration * scopeSr),[targetWf{1}.Phase,targetWf{2}.Phase]);
+                        catch
+                        end
+                        obj.printBeamTiming(fList(ff),beamTiming,nAlign/scopeSr)
+
                         %% Update dataset
                         for chIdx = 1:obj.NChannel
                             runIdx = numel(obj.Dataset(chIdx).KpParameter) + 1;
@@ -476,12 +539,30 @@ classdef KpPredistortion < handle
                                 [~,~,runIdx] = obj.findKpModData(chIdx,V0(vv),fList(ff),alphaList(aa),obj.Beta);
                             end
                             obj.Dataset(chIdx).KpParameter{runIdx} = [V0(vv);fList(ff);alphaList(aa);obj.Beta];
-                            obj.Dataset(chIdx).Y{runIdx} = controlWfl{chIdx}.Sample;
+                            obj.Dataset(chIdx).Y{runIdx} = bestControlWfl{chIdx}.Sample; % (NEW) best measured shot
                             % obj.Dataset(chIdx).XTarget{obj.RunIdx} = targetWf{chIdx}.Sample;
-                            obj.Error(chIdx,runIdx) = errorHistory{chIdx}(end);
+                            obj.Error(chIdx,runIdx) = bestErr(chIdx);
+
+                            % (NEW) when/how this waveform was trained (used for the beam-timing
+                            % shift and for the lookup warning in predictKp)
+                            info = obj.makeTrainInfo(bestErr(chIdx));
+                            info.BestIteration = bestIter(chIdx);
+                            info.NIterations = numel(errorHistory{chIdx});
+                            info.IsFilterError = obj.IsFilterError;
+                            info.AlignDelay = nAlign / scopeSr;       % [s], both channels
+                            info.BeamTimingMeasured = beamTiming;      % [s], KP1 - KP2
+                            info.TargetPhase = targetWf{chIdx}.Phase;  % phase the ILC trained to
+                            if obj.IsSaveErrorHistory
+                                info.ErrorHistory = errorHistory{chIdx}; % (NEW) error per iteration, for gain analysis
+                            end
+                            info.EdgeTime = obj.EdgeTime;
+                            info.GainP = pAdapt(chIdx);         % (NEW) ILC gain used (after the first shot)
+                            info.GainResponse = gEst(chIdx);    % (NEW) measured response g [ML/V], NaN if fixed gain
+                            obj.setDatasetCell(chIdx,"KpTrainInfo",runIdx,info);
 
                             disp("KP" + chIdx + ", V0 = " + V0(vv) +" Er, f = " + fList(ff)/1e6 + " MHz, alpha = " + alphaList(aa))
-                            disp("error: " + errorHistory{chIdx}(end))
+                            disp("error: " + bestErr(chIdx) + " (best, iteration " + bestIter(chIdx) + " of " + numel(errorHistory{chIdx}) + ")" ...
+                                + sprintf(", gain P = %.2f", pAdapt(chIdx)) + obj.ifGain(gEst(chIdx)))
 
                             %Add saving of last known waveform for
                             %evaluating error
@@ -500,18 +581,26 @@ classdef KpPredistortion < handle
                             end
 
                             obj.Dataset(chIdx).KpParameterResults{runIdx2}=[V0(vv);fList(ff);alphaList(aa);obj.Beta];
-                            obj.Dataset(chIdx).KpResults{runIdx2}=lastwaveform{chIdx}; %Saves trace of last run
+                            obj.Dataset(chIdx).KpResults{runIdx2}=bestTrace{chIdx}; %Saves scope trace of the saved (best) waveform
                             obj.Dataset(chIdx).KpResultsTimeList{runIdx2}=tList;
                             
 
                         end
                         obj.RunIdx = runIdx + 1;
+                        % (NEW) progress callback; stop here if a stop after this grid point was requested
+                        s = struct('Stage',"mod",'V0',V0(vv),'Alpha',alphaList(aa),'F',fList(ff),'Error',bestErr);
+                        if obj.afterTrainingPoint(s)
+                            isStopAll = true;
+                            break
+                        end
                     end
+                    if isStopAll, break, end
                 end
+                if isStopAll, break, end
             end
             obj.saveObj
             obj.setHardware
-            toc
+            fprintf("Mod training took %.1f min\n", toc(tStart)/60)
         end
 
         function getKpRampData(obj,V0, lowPassFreq, isPhaseFree, itercts)
@@ -532,7 +621,7 @@ classdef KpPredistortion < handle
             
 
             disp('ILC: gathering control voltage data for KP Ramp...')
-            tic;
+            tStart = tic; % own stopwatch: plain tic/toc is shared and gets restarted by other code (e.g. instrument drivers)
             obj.IsTraining = true;
             %% Set parameters
             obj.setScopeRamp
@@ -556,6 +645,7 @@ classdef KpPredistortion < handle
             eth0 = obj.ErrorThreshold;
 
             %% Main loop
+            isStopAll = false; % (NEW) set when a stop after the current grid point was requested
             for vv = 1:numel(V0)
                 V0Target = obj.getInitialDepthTarget(V0(vv));
                 
@@ -575,7 +665,7 @@ classdef KpPredistortion < handle
                         %     nIter = nIter0;
                         % end
                         nIter = nIter0;
-                        eth = eth0
+                        eth = eth0; %#ok<NASGU> (semicolon added: no more 'eth = ...' printout)
                         % lowPassFreq = 1e3;
 
                         %% Prepare target and initial control waveform guess
@@ -653,21 +743,23 @@ classdef KpPredistortion < handle
                                 controlWfl{chIdx} = WaveformList("1",waveformOrigin={controlWf},samplingRate=awgSr);
 
                                 %% Visualization
-                                figure(3523+chIdx)
-                                subplot(2,1,1);
-                                plot(tList*1e3, obj.mlScope2realScope(chIdx,targetMl,laserPower(chIdx)), 'k--', 'LineWidth', 1.5); hold on;
-                                plot(tList*1e3, obj.mlScope2realScope(chIdx,scopeMl,laserPower(chIdx)), 'r', 'LineWidth', 1); hold off;
-                                title(sprintf(['KP',num2str(chIdx),', Iteration %d: Target vs Measured Output'], kk));
-                                xlabel('Time (ms)'); ylabel('Voltage (V)');
-                                legend('Target', 'Measured');
+                                if obj.isPlotIteration(kk) % (NEW) PlotEvery
+                                    obj.selectFigure(3523+chIdx); % (NEW) select without raising the window
+                                    subplot(2,1,1);
+                                    plot(tList*1e3, obj.mlScope2realScope(chIdx,targetMl,laserPower(chIdx)), 'k--', 'LineWidth', 1.5); hold on;
+                                    plot(tList*1e3, obj.mlScope2realScope(chIdx,scopeMl,laserPower(chIdx)), 'r', 'LineWidth', 1); hold off;
+                                    title(sprintf(['KP',num2str(chIdx),', Iteration %d: Target vs Measured Output'], kk));
+                                    xlabel('Time (ms)'); ylabel('Voltage (V)');
+                                    legend('Target', 'Measured');
 
-                                subplot(2,1,2);
-                                semilogy(1:kk, errorHistory{chIdx}(1:kk), '-o', 'LineWidth', 1.5);
-                                title('RMS Error Convergence');
-                                xlabel('Iteration'); ylabel('Normalized RMS Error');
-                                grid on;
+                                    subplot(2,1,2);
+                                    semilogy(1:kk, errorHistory{chIdx}(1:kk), '-o', 'LineWidth', 1.5);
+                                    title('RMS Error Convergence');
+                                    xlabel('Iteration'); ylabel('Normalized RMS Error');
+                                    grid on;
 
-                                drawnow ;
+                                    drawnow ;
+                                end
 
                                 %% Check if this channel is converged
                                 if errorHistory{chIdx}(kk) < eth0
@@ -684,24 +776,42 @@ classdef KpPredistortion < handle
                         %% Update dataset
                         for chIdx = 1:obj.NChannel
                             runIdx = numel(obj.Dataset(chIdx).KpRampParameter) + 1;
-                            if isExact(chIdx)
-                                [~,~,runIdx] = obj.findKpRampData(chIdx,V0(vv),alphaList(aa),obj.Beta,obj.IsInverted,targetDepth, obj.RampTime);
+                            % (NEW) Overwrite an existing entry with exactly this key instead of
+                            % appending a duplicate (isExact from predictKpRamp is only set when
+                            % IsGuessUsingOldData = true). If the lookup fails, append as before.
+                            if ~isempty(obj.Dataset(chIdx).KpRampParameter)
+                                try
+                                    [~,isExactSaved,idxSaved] = obj.findKpRampData(chIdx,V0(vv),alphaList(aa),obj.Beta,obj.IsInverted,targetDepth, obj.RampTime);
+                                    if isExactSaved
+                                        runIdx = idxSaved;
+                                    end
+                                catch
+                                end
                             end
                             obj.Dataset(chIdx).KpRampParameter{runIdx} = [V0(vv);alphaList(aa);obj.Beta;obj.IsInverted;targetDepth;obj.RampTime];
                             obj.Dataset(chIdx).YRamp{runIdx} = resample(controlWfl{chIdx}.Sample,obj.SamplingRateRampSave,awgSr);
                             % obj.Dataset(chIdx).XTarget{obj.RunIdx} = targetWf{chIdx}.Sample;
                             obj.Error(chIdx,runIdx) = errorHistory{chIdx}(end);
+                            obj.setDatasetCell(chIdx,"KpRampTrainInfo",runIdx,obj.makeTrainInfo(errorHistory{chIdx}(end))); % (NEW) timestamp etc.
 
                             disp("KP" + chIdx + ", V0 = " + V0(vv) +" Er, " + " alpha = " + alphaList(aa))
                             disp("error: " + errorHistory{chIdx}(end))
                         end
                         obj.RunIdx = runIdx + 1;
+                        % (NEW) progress callback; stop here if a stop after this grid point was requested
+                        s = struct('Stage',"ramp",'V0',V0(vv),'Alpha',alphaList(aa),'F',NaN, ...
+                            'Error',cellfun(@(e) e(end),errorHistory));
+                        if obj.afterTrainingPoint(s)
+                            isStopAll = true;
+                            break
+                        end
                 end
+                if isStopAll, break, end
             end
             obj.IsTraining = false;
             obj.saveObj
             obj.setHardware
-            toc
+            fprintf("Ramp training took %.1f min\n", toc(tStart)/60)
         end
 
         function getFourierData(obj)
@@ -1364,7 +1474,12 @@ classdef KpPredistortion < handle
             end
         end
 
-        function controlWfl = predictKp(obj,chIdx,V0,f,alpha,beta,nCycle,rampTime,isBm, isrunningExp, bmTime)
+        function controlWfl = predictKp(obj,chIdx,V0,f,alpha,beta,nCycle,rampTime,isBm, isrunningExp, bmTime, holdTime, isReference)
+            % Build the full experimental waveform for one channel:
+            %   ramp -> [hold] -> mod (or static reference) -> [bandmapping ramp-down]
+            % holdTime    (NEW, s, default 0): hold at the ramp's end value before the mod starts.
+            % isReference (NEW, default false): replace the modulation by the trained static
+            %             reference (each beam at its DC depth) for the same nCycle/f duration.
             if nargin<10
                 isrunningExp=0;
             end
@@ -1375,14 +1490,39 @@ classdef KpPredistortion < handle
                 obj.BmTime=bmTime;
             end
 
+            if nargin<12 || isempty(holdTime)
+                holdTime = 0;
+            end
+
+            if nargin<13 || isempty(isReference)
+                isReference = false;
+            end
+
             if isrunningExp
                 obj.IsTraining=0;
             end
 
+            if isReference && isBm
+                error("KpPredistortion:refBm", ...
+                    "Bandmapping after the static reference is not supported yet: the trained BM ramp-down starts from the Vi levels, not from the DC levels the reference ends on.")
+            end
+
             if nCycle > 0
-                wflMod = obj.predictKpMod(chIdx,V0,f,alpha,beta,nCycle,1,false);
+                if isReference
+                    wflMod = obj.predictKpRef(chIdx,V0,f,alpha,nCycle);
+                else
+                    wflMod = obj.predictKpMod(chIdx,V0,f,alpha,beta,nCycle,1,false);
+                end
             end
             wflRamp = obj.predictKpRamp(chIdx,V0,alpha,beta,1,false,rampTime);
+
+            % Segments before the modulation: the ramp, plus the optional hold at its end value
+            preOrigin = {wflRamp.WaveformOrigin{1}};
+            if holdTime > 0
+                rampSample = wflRamp.Sample;
+                preOrigin{end+1} = obj.makeHoldWaveform(rampSample(end),holdTime);
+            end
+
             if nCycle > 0
                 rampSample = wflRamp.Sample;
                 endControlVal = rampSample(end);
@@ -1404,9 +1544,9 @@ classdef KpPredistortion < handle
                     
                     %Use next two lines if trying to use training for kprampdown (other option is above):              
                     wfRampDown = obj.predictKpRamp(chIdx,V0,alpha,beta,1,false, obj.BmTime, false);
-                    controlWfl = WaveformList("c",waveformOrigin={wflRamp.WaveformOrigin{1},wfMod,wfRampDown.WaveformOrigin{1}},samplingRate = obj.SamplingRateAwg);
+                    controlWfl = WaveformList("c",waveformOrigin=[preOrigin,{wfMod,wfRampDown.WaveformOrigin{1}}],samplingRate = obj.SamplingRateAwg);
                 else
-                    controlWfl = WaveformList("c",waveformOrigin={wflRamp.WaveformOrigin{1},wfMod},samplingRate = obj.SamplingRateAwg);
+                    controlWfl = WaveformList("c",waveformOrigin=[preOrigin,{wfMod}],samplingRate = obj.SamplingRateAwg);
                 end
             else
                 if isBm
@@ -1418,17 +1558,26 @@ classdef KpPredistortion < handle
                     % controlWfl = WaveformList("c",waveformOrigin={wflRamp.WaveformOrigin{1},wfRampDown},samplingRate = obj.SamplingRateAwg);
                     % Use lines for KpRampDown with training.
                     wfRampDown = obj.predictKpRamp(chIdx,V0,alpha,beta,1,false, obj.BmTime, false);
-                    controlWfl = WaveformList("c",waveformOrigin={wflRamp.WaveformOrigin{1},wfRampDown.WaveformOrigin{1}},samplingRate = obj.SamplingRateAwg);
+                    controlWfl = WaveformList("c",waveformOrigin=[preOrigin,{wfRampDown.WaveformOrigin{1}}],samplingRate = obj.SamplingRateAwg);
+                elseif holdTime > 0
+                    controlWfl = WaveformList("c",waveformOrigin=preOrigin,samplingRate = obj.SamplingRateAwg);
                 else
                     controlWfl = wflRamp;
                 end
             end
+
+            % (NEW) one-line warning per segment whose trained waveform is not an exact match
+            obj.checkKpLookup(chIdx,V0,f,alpha,beta,nCycle,rampTime,isBm,isReference);
         end
 
         function [controlWfl,targetWfl,isExact] = predictKpMod(obj,chIdx,V0,f,alpha,beta,nCycle,laserPower,isDc,phi)
             % Predict control waveform from KP parameters
-            % [~,isExact] = obj.findKpModData(chIdx,V0,f,alpha,beta);
-            isExact=false;
+            if ~isempty(obj.Dataset(chIdx).KpParameter)
+                [~,isExact] = obj.findKpModData(chIdx,V0,f,alpha,beta);
+            else
+                isExact = false; % empty dataset (e.g. right after ClearKpDataset): nothing to overwrite
+            end
+            % isExact=false;
             sr = obj.SamplingRateAwg;
             duration = 1/f * nCycle;
             targetWfl = obj.getKpModTarget(chIdx,V0,f,alpha,beta,nCycle);
@@ -1450,7 +1599,7 @@ classdef KpPredistortion < handle
             elseif obj.Method == "ILC"
                 nRs = 1;
                 % tCut = obj.IgnoredTime;
-                [controlVoltage,isExact] = obj.findKpModData(chIdx,V0,f,alpha,beta);
+                [controlVoltage,isExact,runIdxUsed] = obj.findKpModData(chIdx,V0,f,alpha,beta);
                 % controlVoltage = resample(controlVoltage,sr * nRs, sr);
                 sr = sr * nRs;
                 T = 1/f;
@@ -1488,7 +1637,14 @@ classdef KpPredistortion < handle
                 % Sum the harmonics (Synthesis)
                 % We skip k=0 (DC) in the loop and add it separately
                 tShift = mod(targetWf.Phase,2*pi) / 2 / pi * T;
-                t = t_new + tShift;
+                % (NEW) Beam timing: evaluating the trained (periodic) control later by
+                % beamShift makes this channel's light content line up with KP2's.
+                % Only for experiment predictions (training always passes phi explicitly).
+                beamShift = 0;
+                if nargin < 10 && obj.IsAlignBeamTiming
+                    beamShift = obj.getBeamShift(chIdx,runIdxUsed);
+                end
+                t = t_new + tShift + beamShift;
                 for k = 1:max_k
                     % We use 2 * real(ck * exp(jwt)) to account for negative frequencies
                     reconstructed = reconstructed + ...
@@ -1517,6 +1673,33 @@ classdef KpPredistortion < handle
                 controlWf = obj.predictAwg(chIdx,targetWf,laserPower);
             end
             controlWfl = WaveformList("1",waveformOrigin={controlWf},samplingRate=sr);
+        end
+
+        function controlWfl = predictKpRef(obj,chIdx,V0,f,alpha,nCycle)
+            % (NEW) Static reference segment: constant control at the trained DC level
+            % (from getKpRefData), with exactly as many samples as predictKpMod would
+            % give for the same f and nCycle, so reference and mod runs last equally long.
+            sr = obj.SamplingRateAwg;
+            yRef = obj.findKpRefData(chIdx,V0,alpha,true);
+            level = obj.refLevel(yRef);
+            T = 1/f;
+            nIgnoredCycle = 1; % same bookkeeping as predictKpMod
+            nNew = numel(0:1/sr:(nCycle+2*nIgnoredCycle)/f-1/sr);
+            nRef = nNew - 2*round(T*sr)*nIgnoredCycle;
+            tList = (0:nRef-1)/sr;
+            controlWf = InterpolatedWaveform(duration = range(tList),samplingRate=sr);
+            controlWf.SampleData = repmat(level,nRef,1); % column, like predictKpMod's output
+            controlWf.TimeData = tList;
+            controlWfl = WaveformList("1",waveformOrigin={controlWf},samplingRate=sr);
+        end
+
+        function wf = makeHoldWaveform(obj,value,holdTime)
+            % (NEW) Constant segment at 'value' [AWG V] lasting holdTime, at the AWG rate
+            sr = obj.SamplingRateAwg;
+            tList = 0:1/sr:holdTime;
+            wf = InterpolatedWaveform(duration = range(tList),samplingRate=sr);
+            wf.SampleData = repmat(value,numel(tList),1);
+            wf.TimeData = tList;
         end
 
         
@@ -1987,13 +2170,7 @@ classdef KpPredistortion < handle
                     error("Delay is found to be negative. Check if you have a signal.")
                 end
             else
-                if isfield(targetWf,"Frequency")
-                    f = targetWf.Frequency;
-                else
-                    f = obj.FrequencyRange(1);
-                end
-                delay = obj.DelayFunc{chIdx}(f);
-                delay = round(delay * scopeSr / obj.SamplingRateScope);
+                delay = obj.alignDelaySamples(chIdx,targetWf,scopeSr); % (moved to a helper, unchanged)
                 scopeAligned = scopeRaw(delay+1:end);
             end
 
@@ -2276,9 +2453,20 @@ classdef KpPredistortion < handle
         end
 
         function setScopeSine(obj)
-            % Set scope duration based on sine pulse duration
-            obj.Scope.Duration = 10^round(log10(obj.SineDuration));
-            obj.Scope.NSample = obj.SamplingRateScope * 10^round(log10(obj.SineDuration));
+            % Set scope duration based on sine pulse duration.
+            % (FIX) The record must cover the waveform plus the AWG->scope delay; use the
+            % shortest 1-2-5 duration that does (80 us -> 100 us, same as before). The old
+            % 10^round(log10(SineDuration)) cut the waveform short for ~98-316 us and >1 ms.
+            delayMax = 5e-6;
+            if ~isempty(obj.DelayTimeEstimated)
+                delayMax = max([obj.DelayTimeEstimated(:); delayMax]);
+            end
+            need = obj.SineDuration + delayMax + 5e-6;     % + margin
+            k = floor(log10(need));
+            steps = [1 2 5 10];
+            dur = steps(find(steps*10^k >= need*(1 - 1e-9), 1)) * 10^k;
+            obj.Scope.Duration = dur;
+            obj.Scope.NSample = round(obj.SamplingRateScope * dur);
             obj.Scope.set
             % pause(0.3)
             obj.Scope.startFromEdge
@@ -2435,6 +2623,7 @@ classdef KpPredistortion < handle
             for ii=1:2
             obj.Dataset(ii).KpRampParameter={};
             obj.Dataset(ii).YRamp={};
+            obj.Dataset(ii).KpRampTrainInfo={}; % (NEW) keep records aligned with the waveforms
             end
             obj.IsTraining=false;
             obj.saveObj;
@@ -2460,6 +2649,8 @@ classdef KpPredistortion < handle
             obj.Dataset(ii).YRamp={};
             obj.Dataset(ii).KpParameter={};
             obj.Dataset(ii).Y={};
+            obj.Dataset(ii).KpRampTrainInfo={}; % (NEW) keep records aligned with the waveforms
+            obj.Dataset(ii).KpTrainInfo={};
             end
             obj.IsTraining=false;
             obj.saveObj;
@@ -2483,7 +2674,7 @@ classdef KpPredistortion < handle
             end
 
             disp('ILC: gathering control voltage data for KP Ramp...')
-            % tic;
+            tStart = tic; % own stopwatch: plain tic/toc is shared and gets restarted by other code (e.g. instrument drivers)
             obj.IsTraining = true; %Allows for switching of some hardware parameters for specificness to training.
             laserPower = obj.measureLaserPower;
             %% Set parameters and scope settings
@@ -2650,7 +2841,7 @@ classdef KpPredistortion < handle
             obj.IsTraining = false;
             obj.saveObj
             obj.setHardware
-            toc
+            fprintf("Tanh ramp training took %.1f min\n", toc(tStart)/60)
 
         end
         
@@ -3099,6 +3290,538 @@ classdef KpPredistortion < handle
             ind=runIdx;
 
             isExact = all(v == A(:,runIdx));
+        end
+
+        %% ================= (NEW) Static reference (no modulation) =================
+        function getKpRefData(obj,V0)
+            % ILC training of the static reference: each beam held at the DC depth it
+            % has during modulation, KP1 = alpha/2*V0 and KP2 = (1+alpha/2)*V0, so the
+            % effective lattice is V0 with the same per-beam power as the mod runs.
+            % One entry per (V0, alpha); alpha list follows IsOverride/AlphaListOverride
+            % exactly like getKpModData. Trained on a SineDuration-long constant target
+            % and extended to the mod time in predictKpRef. Uses the usual KP ramps.
+            disp('ILC: gathering control voltage data for the static reference (no modulation)...')
+            tStart = tic; % own stopwatch: plain tic/toc is shared and gets restarted by other code (e.g. instrument drivers)
+            %% Set parameters
+            obj.setScopeSine
+            pause(2);
+            obj.setScopeSine;
+            nGrid = obj.NGrid;
+            laserPower = obj.measureLaserPower;
+            rampCalib = cell(1,obj.NChannel);
+            for chIdx = 1:obj.NChannel
+                rampCalib{chIdx} = loadVar("LatticeCalib.mat","KP" + chIdx + "Pd2Keysight");
+            end
+            ignoredPoints = max(obj.NIgnoredSample, round(obj.EdgeTime * obj.SamplingRateAwg)); % (NEW) edge window, see EdgeTime
+            awgSr = obj.SamplingRateAwg;
+
+            %% Training parameters (same as getKpModData)
+            nIter = 50;          % How many times to update the waveform
+            P0 = 0.3;            % "Proportional" gain; equals getKpModData's PFunc value
+            lowPassFreq = 10e6;  % Low pass filter for the feedback
+            eth0 = obj.ErrorThreshold;
+            fRef = 1/obj.SineDuration; % one "cycle" of a zero-amplitude sine = constant target lasting SineDuration
+
+            %% Main loop
+            isStopAll = false; % (NEW) set when a stop after the current grid point was requested
+            for vv = 1:numel(V0)
+                V0Target = obj.getInitialDepthTarget(V0(vv));
+                if obj.IsOverride
+                    alphaList = obj.AlphaListOverride;
+                else
+                    alphaList = linspace(2*V0Target/V0(vv)/obj.Beta,obj.AlphaMaximum,nGrid);
+                end
+                for aa = 1:numel(alphaList)
+                    obj.setScopeRangeKp(V0(vv),alphaList(aa))
+                    P = P0 * ones(1,obj.NChannel);
+
+                    %% Prepare target and initial control waveform guess
+                    targetWf = cell(1,2);
+                    controlWfl = cell(1,2);
+                    isExact = [false,false];
+                    for chIdx = 1:obj.NChannel
+                        % beta = 0 and phi = 0: constant target at this beam's DC depth
+                        targetWfl = obj.getKpModTarget(chIdx,V0(vv),fRef,alphaList(aa),0,1,0);
+                        targetWf{chIdx} = targetWfl.WaveformOrigin{1};
+                        tList = targetWf{chIdx}.StartTime : targetWf{chIdx}.TimeStep : targetWf{chIdx}.EndTime;
+                        [oldY,isExact(chIdx)] = obj.findKpRefData(chIdx,V0(vv),alphaList(aa),false);
+                        if obj.IsGuessUsingOldData && isExact(chIdx) && numel(oldY) == numel(tList)
+                            guess = oldY;
+                        else
+                            guess = slmeval(targetWf{chIdx}.Sample,rampCalib{chIdx}); % static calibration
+                        end
+                        controlWf = InterpolatedWaveform(duration = targetWf{chIdx}.Duration,samplingRate=awgSr);
+                        controlWf.SampleData = guess;
+                        controlWf.TimeData = tList;
+                        controlWfl{chIdx} = WaveformList("1",waveformOrigin={controlWf},samplingRate=awgSr);
+                    end
+
+                    %% Perform training (same loop as getKpModData)
+                    errorHistory = cell(1,obj.NChannel);
+                    isConverged = zeros(1,obj.NChannel);
+                    % (NEW) best measured shot per channel: its waveform and scope trace are what get saved
+                    bestErr = inf(1,obj.NChannel);
+                    bestIter = zeros(1,obj.NChannel);
+                    bestControlWfl = controlWfl;
+                    bestTrace = cell(1,obj.NChannel);
+                    tListSave = cell(1,obj.NChannel);
+                    for kk = 1:nIter
+                        if all(isConverged)
+                            break
+                        end
+                        obj.sendAndRead(controlWfl)
+                        for chIdx = 1:obj.NChannel
+                            if isConverged(chIdx)
+                                continue
+                            end
+
+                            %% Update P gain
+                            if kk > 3 ...
+                                    && errorHistory{chIdx}(kk-1) - errorHistory{chIdx}(kk-2) > 0 ...
+                                    && errorHistory{chIdx}(kk-2) - errorHistory{chIdx}(kk-3) > 0
+                                P(chIdx) = P(chIdx) * 0.8;
+                            end
+
+                            %% Update control voltage from error signal
+                            tList = targetWf{chIdx}.StartTime : targetWf{chIdx}.TimeStep : targetWf{chIdx}.EndTime;
+                            [controlMl,targetMl,scopeMl] = obj.processData(chIdx,targetWf{chIdx},laserPower(chIdx),false,false,false);
+                            scopeMlRaw = scopeMl;                      % (NEW) unfiltered, for the saved trace
+                            scopeMl = obj.filterScope(scopeMl,awgSr);  % (NEW) optional low-pass (IsFilterError) before error and update
+                            controlMl = obj.mlWf2realWf(controlMl);
+                            errorHistory{chIdx}(kk) = obj.computeErrorRaw(...
+                                scopeMl(ignoredPoints+1:end - ignoredPoints),...
+                                targetMl(ignoredPoints+1:end - ignoredPoints),...
+                                obj.realScope2MlScope(chIdx,targetWf{chIdx}.Offset,laserPower(chIdx))+1);
+                            if errorHistory{chIdx}(kk) < bestErr(chIdx)    % (NEW) remember the best measured shot
+                                bestErr(chIdx) = errorHistory{chIdx}(kk);
+                                bestIter(chIdx) = kk;
+                                bestControlWfl{chIdx} = controlWfl{chIdx}; % the waveform just measured
+                                bestTrace{chIdx} = obj.mlScope2realScope(chIdx,scopeMlRaw,laserPower(chIdx));
+                            end
+                            controlMl = controlMl + P(chIdx) * (targetMl - scopeMl);
+                            controlMl = lowpass(controlMl, lowPassFreq, awgSr);
+                            controlMl = max(min(controlMl, obj.VoltageRange(2)), obj.VoltageRange(1));
+                            controlWf = InterpolatedWaveform(duration = targetWf{chIdx}.Duration,samplingRate=awgSr);
+                            controlWf.TimeData = tList;
+                            controlWf.SampleData = controlMl;
+                            controlWfl{chIdx} = WaveformList("1",waveformOrigin={controlWf},samplingRate=awgSr);
+
+                            %% Visualization
+                            if obj.isPlotIteration(kk) % (NEW) PlotEvery
+                                obj.selectFigure(3523+chIdx); % (NEW) select without raising the window
+                                subplot(2,1,1);
+                                plot(tList*1e6, obj.mlScope2realScope(chIdx,targetMl,laserPower(chIdx)), 'k--', 'LineWidth', 1.5); hold on;
+                                plot(tList*1e6, obj.mlScope2realScope(chIdx,scopeMl,laserPower(chIdx)), 'r', 'LineWidth', 1); hold off;
+                                title(sprintf(['KP',num2str(chIdx),' reference, Iteration %d: Target vs Measured Output'], kk));
+                                xlabel('Time (us)'); ylabel('Voltage (V)');
+                                legend('Target', 'Measured');
+
+                                subplot(2,1,2);
+                                semilogy(1:kk, errorHistory{chIdx}(1:kk), '-o', 'LineWidth', 1.5);
+                                title('RMS Error Convergence');
+                                xlabel('Iteration'); ylabel('Normalized RMS Error');
+                                grid on;
+
+                                drawnow ;
+                            end
+
+                            tListSave{chIdx} = tList;
+
+                            %% Check if this channel is converged
+                            if errorHistory{chIdx}(kk) < eth0
+                                isConverged(chIdx) = 1;
+                            end
+                            if kk >= 10
+                                histError = errorHistory{chIdx}(end-9:end);
+                                if std(histError) / mean(histError) < 0.1 || std(histError) < eth0/3
+                                    isConverged(chIdx) = 1;
+                                end
+                            end
+                            if kk - bestIter(chIdx) >= obj.NPatience   % (NEW) noise floor: no new best for NPatience shots
+                                isConverged(chIdx) = 1;
+                            end
+                        end
+                    end
+
+                    %% Update dataset (an exact key is overwritten, otherwise appended)
+                    for chIdx = 1:obj.NChannel
+                        [~,isEx,idx] = obj.findKpRefData(chIdx,V0(vv),alphaList(aa),false);
+                        if isEx
+                            runIdx = idx;
+                        elseif isfield(obj.Dataset,'KpRefParameter') && iscell(obj.Dataset(chIdx).KpRefParameter)
+                            runIdx = numel(obj.Dataset(chIdx).KpRefParameter) + 1;
+                        else
+                            runIdx = 1;
+                        end
+                        obj.setDatasetCell(chIdx,"KpRefParameter",runIdx,[V0(vv);alphaList(aa)]);
+                        obj.setDatasetCell(chIdx,"KpRef",runIdx,bestControlWfl{chIdx}.Sample);
+                        obj.setDatasetCell(chIdx,"KpRefResults",runIdx,bestTrace{chIdx}); % scope trace of the saved (best) waveform [V]
+                        obj.setDatasetCell(chIdx,"KpRefResultsTimeList",runIdx,tListSave{chIdx});
+                        info = obj.makeTrainInfo(bestErr(chIdx));
+                        info.BestIteration = bestIter(chIdx);
+                        info.NIterations = numel(errorHistory{chIdx});
+                        info.IsFilterError = obj.IsFilterError;
+                        obj.setDatasetCell(chIdx,"KpRefTrainInfo",runIdx,info);
+
+                        disp("KP" + chIdx + " reference, V0 = " + V0(vv) + " Er, alpha = " + alphaList(aa))
+                        disp("error: " + bestErr(chIdx) + " (best, iteration " + bestIter(chIdx) + " of " + numel(errorHistory{chIdx}) + ")")
+                    end
+                    % (NEW) progress callback; stop here if a stop after this grid point was requested
+                    s = struct('Stage',"ref",'V0',V0(vv),'Alpha',alphaList(aa),'F',NaN,'Error',bestErr);
+                    if obj.afterTrainingPoint(s)
+                        isStopAll = true;
+                        break
+                    end
+                end
+                if isStopAll, break, end
+            end
+            obj.saveObj
+            obj.setHardware
+            fprintf("Reference training took %.1f min\n", toc(tStart)/60)
+        end
+
+        function [controlVoltage,isExact,runIdx] = findKpRefData(obj,chIdx,V0,alpha,isErrorIfMissing)
+            % Nearest trained reference entry for [V0; alpha] (newest copy wins, like the
+            % other lookups). With isErrorIfMissing = false, returns [] if none exist.
+            if nargin < 5
+                isErrorIfMissing = true;
+            end
+            controlVoltage = [];
+            isExact = false;
+            runIdx = 0;
+            if ~isfield(obj.Dataset,'KpRefParameter') || isempty(obj.Dataset(chIdx).KpRefParameter)
+                if isErrorIfMissing
+                    error("KpPredistortion:noReference","No static reference training found for KP%d. Run kpp.getKpRefData(V0) first.",chIdx)
+                end
+                return
+            end
+            A = cell2mat(obj.Dataset(chIdx).KpRefParameter);
+            v = [V0;alpha];
+            mu = mean(A, 2);
+            sig = std(A, 0, 2);
+            sig(sig==0) = max(mu(sig == 0),1e-20);
+            A_norm = (A - mu) ./ sig;
+            v_norm = (v - mu) ./ sig;
+            d = vecnorm(A_norm-v_norm);
+            runIdx = find(d == min(d), 1, 'last');
+            controlVoltage = obj.Dataset(chIdx).KpRef{runIdx};
+            isExact = all(v == A(:,runIdx));
+        end
+
+        function level = refLevel(obj,y) %#ok<INUSL>
+            % DC control level of a trained reference waveform: mean over its steady part
+            % (skips the first 25%, where the ILC compensates the turn-on, and the last 10%)
+            y = y(:);
+            n = numel(y);
+            level = mean(y(floor(0.25*n)+1:ceil(0.9*n)));
+        end
+
+        function ClearKpRefDataset(obj)
+            for ii=1:2
+                obj.Dataset(ii).KpRefParameter={};
+                obj.Dataset(ii).KpRef={};
+                obj.Dataset(ii).KpRefResults={};
+                obj.Dataset(ii).KpRefResultsTimeList={};
+                obj.Dataset(ii).KpRefTrainInfo={};
+            end
+            obj.IsTraining=false;
+            obj.saveObj;
+        end
+
+        %% ================= (NEW) Beam timing between KP1 and KP2 =================
+        function nDelay = alignDelaySamples(obj,chIdx,targetWf,scopeSr)
+            % Scope-sample delay processData uses to line the scope trace up with the AWG
+            % waveform (moved here unchanged so the beam-timing code uses the same number).
+            % Note: isfield is false for waveform objects, so in practice f = FrequencyRange(1).
+            if isfield(targetWf,"Frequency")
+                f = targetWf.Frequency;
+            else
+                f = obj.FrequencyRange(1);
+            end
+            delay = obj.DelayFunc{chIdx}(f);
+            nDelay = round(delay * scopeSr / obj.SamplingRateScope);
+        end
+
+        function dt = measureBeamTiming(obj,f,nAlign,nWf,targetPhase)
+            % KP1 - KP2 timing of the light [s] from the raw scope traces of the last shot
+            % (positive = KP1 later). Least-squares fit of the fundamental at f over the
+            % window where both waveforms play, corrected for each target's own phase.
+            % Reads obj.Scope.Sample only; does not talk to the hardware.
+            scopeSr = obj.Scope.SamplingRate;
+            x = obj.Scope.Sample;
+            nEdge = round(2 * obj.IgnoredTime * scopeSr);
+            i0 = max(nAlign) + nEdge + 1;
+            i1 = min(min(nAlign) + nWf - nEdge, size(x,2));
+            if i1 - i0 < 2 * scopeSr / f
+                dt = NaN;
+                return
+            end
+            w = 2*pi*f;
+            t = (i0:i1).' / scopeSr;
+            A = [ones(size(t)), cos(w*t), sin(w*t)];
+            tau = zeros(1,2);
+            for ch = 1:2
+                c = A \ double(x(ch,i0:i1)).';
+                theta = atan2(c(2), c(3));             % y = a + R*sin(w*t + theta)
+                tau(ch) = (targetPhase(ch) - theta) / w;
+            end
+            dt = angle(exp(1i*w*(tau(1) - tau(2)))) / w; % wrapped to +-T/2
+        end
+
+        function printBeamTiming(obj,f,beamTiming,alignDelay)
+            dAlign = (alignDelay(1) - alignDelay(end)) * 1e9;
+            if obj.IsAlignBeamTiming
+                note = "removed in predictKpMod";
+            else
+                note = "NOT removed: IsAlignBeamTiming = false";
+            end
+            fprintf("Beam timing KP1-KP2 @ %.3g MHz: %.1f ns on scope, %.1f ns from alignment delays (%s)\n",...
+                f/1e6, beamTiming*1e9, dAlign, note);
+        end
+
+        function s = getBeamShift(obj,chIdx,runIdx)
+            % Time shift [s] for this channel's mod reconstruction so its light lines up
+            % with KP2 (the reference channel). 0 if the entry has no timing record.
+            s = 0;
+            info = obj.getDatasetCell(chIdx,"KpTrainInfo",runIdx);
+            if ~(isstruct(info) && isfield(info,'AlignDelay'))
+                return
+            end
+            a = info.AlignDelay;
+            if numel(a) ~= obj.NChannel || any(~isfinite(a))
+                return
+            end
+            s = a(chIdx) - a(obj.NChannel);
+            if abs(s) > 500e-9
+                st = warning('off','backtrace');
+                warning('KpPredistortion:beamShift','KP%d: beam timing shift of %.0f ns looks unphysical, not applied. Check measureDelay.',chIdx,s*1e9);
+                warning(st);
+                s = 0;
+            end
+        end
+
+        function dt = checkKpTiming(obj,V0,f,alpha,beta)
+            % Hardware check of the beam timing as kpControl produces it: plays the
+            % predictKpMod segments (experiment phases, beam-timing shift included) for
+            % one SineDuration and prints the KP1 - KP2 timing of the light. Expect ~0 ns
+            % for waveforms trained with the timing record. Run setHardware and
+            % measureDelay first, as for training.
+            if nargin < 5
+                beta = obj.Beta;
+            end
+            obj.setScopeSine
+            pause(2);
+            obj.setScopeSine;
+            obj.setScopeRangeKp(V0,alpha)
+            nCycle = floor(obj.SineDuration * f);
+            wfl = cell(1,obj.NChannel);
+            ph = zeros(1,obj.NChannel);
+            for chIdx = 1:obj.NChannel
+                [wfl{chIdx},targetWfl] = obj.predictKpMod(chIdx,V0,f,alpha,beta,nCycle,1,false);
+                ph(chIdx) = targetWfl.WaveformOrigin{1}.Phase;
+            end
+            obj.sendAndRead(wfl)
+            scopeSr = obj.Scope.SamplingRate;
+            nAlign = zeros(1,obj.NChannel);
+            for chIdx = 1:obj.NChannel
+                nAlign(chIdx) = obj.alignDelaySamples(chIdx,targetWfl.WaveformOrigin{1},scopeSr);
+            end
+            nWf = round(numel(wfl{1}.Sample) / obj.SamplingRateAwg * scopeSr);
+            dt = obj.measureBeamTiming(f,nAlign,nWf,ph);
+            fprintf("KP1-KP2 timing of the predicted mod waveforms @ %.3g MHz: %.1f ns\n", f/1e6, dt*1e9);
+        end
+
+        function g = responseAtFrequency(~,controlV,scopeMl,t,f,nEdge)
+            % (NEW) |fundamental of the measured trace| / |fundamental of the control| at f,
+            % least-squares over the error window: the loop gain per unit P for this point
+            % (scope in the ILC's ML units, control in AWG volts). NaN if not measurable.
+            g = NaN;
+            n = min([numel(controlV), numel(scopeMl), numel(t)]);
+            idx = (nEdge+1):(n-nEdge);
+            if numel(idx) < 10
+                return
+            end
+            tt = t(idx); tt = tt(:);
+            A = [ones(numel(tt),1), cos(2*pi*f*tt), sin(2*pi*f*tt)];
+            cu = A \ reshape(double(controlV(idx)),[],1);
+            cy = A \ reshape(double(scopeMl(idx)),[],1);
+            au = hypot(cu(2),cu(3));
+            if au < 1e-4
+                return
+            end
+            g = hypot(cy(2),cy(3)) / au;
+        end
+
+        function s = ifGain(~,g)
+            if isfinite(g)
+                s = sprintf(" (measured response g = %.2f)",g);
+            else
+                s = " (fixed)";
+            end
+        end
+
+        function stop = afterTrainingPoint(obj,s)
+            % (NEW) Called after each trained grid point has been saved in memory:
+            % runs ProgressFcn (GUI progress) and reports whether a stop after this
+            % point was requested. Never stops training because of a callback error.
+            if ~isempty(obj.ProgressFcn)
+                try
+                    obj.ProgressFcn(s);
+                catch
+                end
+            end
+            drawnow; % lets GUI buttons (stop requests) be processed
+            stop = obj.IsStopRequested;
+            if stop
+                disp("Stop requested: stopping after this grid point. Completed points are saved.")
+            end
+        end
+
+        function y = periodicEdgeFill(obj,y,f,sr)
+            % (NEW) Replace the first/last EdgeTime of a periodic control waveform with the
+            % same waveform taken whole periods further inside, so the edges carry the
+            % trained steady-state waveform instead of turn-on/turn-off corrections.
+            % Left unchanged if EdgeTime is 0 or the record has too few periods.
+            nEdge = round(obj.EdgeTime * sr);
+            if nEdge < 1 || f <= 0
+                return
+            end
+            shift = ceil(obj.EdgeTime * f) / f * sr;   % whole periods, in samples (may be fractional)
+            n = numel(y);
+            if n - 2*nEdge < 2*shift
+                return
+            end
+            yy = y(:).';
+            y(1:nEdge) = obj.localSpline(yy, (0:nEdge-1) + shift);
+            y(n-nEdge+1:n) = obj.localSpline(yy, (n-nEdge:n-1) - shift);
+        end
+
+        function v = localSpline(~,yy,tq)
+            % Spline interpolation of yy (sample k at time k-1) at times tq, fitted only on
+            % the samples around tq: same result to high accuracy, much faster on long records
+            i0 = max(1, floor(min(tq)) + 1 - 8);
+            i1 = min(numel(yy), ceil(max(tq)) + 1 + 8);
+            idx = i0:i1;
+            v = interp1(idx - 1, yy(idx), tq, 'spline');
+        end
+
+        function tf = isPlotIteration(obj,kk)
+            % (NEW) Whether to update the training plots on iteration kk (PlotEvery)
+            tf = obj.PlotEvery >= 1 && mod(kk - 1, round(obj.PlotEvery)) == 0;
+        end
+
+        function selectFigure(~,n)
+            % (NEW) Make figure n current without raising its window (figure(n) brings it to
+            % the front on every call, which is slow and covers the GUI). Creates it if needed.
+            h = findall(groot,'Type','figure','Number',n);
+            if isempty(h)
+                figure(n);
+            else
+                set(groot,'CurrentFigure',h(1));
+            end
+        end
+
+        function y = filterScope(obj,y,sr)
+            % Zero-phase 4th-order Butterworth low-pass at ErrorFilterFreq when IsFilterError
+            % is on: flat passband (no gain or phase change at the target frequencies), so it
+            % only removes noise. Skipped if the cutoff is too close to Nyquist.
+            if obj.IsFilterError && obj.ErrorFilterFreq < 0.45*sr
+                [b,a] = butter(4, obj.ErrorFilterFreq/(sr/2), 'low');
+                y = filtfilt(b,a,double(y));
+            end
+        end
+
+        %% ================= (NEW) Training records and lookup warning =================
+        function info = makeTrainInfo(obj,finalError)
+            % Small record stored next to each trained waveform
+            info = struct();
+            info.Time = char(datetime('now','Format','yyyy-MM-dd HH:mm'));
+            info.FinalError = finalError;
+            info.TriggerDelay = [];
+            try
+                info.TriggerDelay = obj.MainAwg.TriggerDelay; % AWG trigger delays active during training
+            catch
+            end
+            info.CorrFactor = obj.CorrFactor;
+            info.IsUseCorrection = obj.IsUseCorrection;
+            info.InitialDepth = obj.InitialDepth;
+            info.IsInverted = obj.IsInverted;
+            info.SamplingRateAwg = obj.SamplingRateAwg;
+        end
+
+        function setDatasetCell(obj,chIdx,field,idx,value)
+            % obj.Dataset(chIdx).(field){idx} = value, creating the cell field if needed
+            field = char(field);
+            if ~isfield(obj.Dataset,field) || (isempty(obj.Dataset(chIdx).(field)) && ~iscell(obj.Dataset(chIdx).(field)))
+                obj.Dataset(chIdx).(field) = {};
+            end
+            obj.Dataset(chIdx).(field){idx} = value;
+        end
+
+        function v = getDatasetCell(obj,chIdx,field,idx)
+            % obj.Dataset(chIdx).(field){idx}, or [] if it does not exist
+            v = [];
+            field = char(field);
+            if isfield(obj.Dataset,field) && iscell(obj.Dataset(chIdx).(field)) ...
+                    && idx >= 1 && idx <= numel(obj.Dataset(chIdx).(field))
+                v = obj.Dataset(chIdx).(field){idx};
+            end
+        end
+
+        function checkKpLookup(obj,chIdx,V0,f,alpha,beta,nCycle,rampTime,isBm,isReference)
+            % Warn (one line each) when predictKp had to use a trained waveform whose key
+            % does not match the request. Never stops waveform generation.
+            % Silence with: warning('off','KpPredistortion:inexactLookup')
+            try
+                Vi = obj.getInitialDepthTarget(V0);
+                if nCycle > 0
+                    if isReference
+                        [~,~,idx] = obj.findKpRefData(chIdx,V0,alpha,true);
+                        obj.warnIfInexact(chIdx,"reference","KpRefParameter","KpRefTrainInfo",...
+                            ["V0","alpha"],[V0;alpha],idx)
+                    else
+                        [~,~,idx] = obj.findKpModData(chIdx,V0,f,alpha,beta);
+                        obj.warnIfInexact(chIdx,"mod","KpParameter","KpTrainInfo",...
+                            ["V0","f","alpha","beta"],[V0;f;alpha;beta],idx)
+                    end
+                end
+                rampNames = ["V0","alpha","beta","inverted","Vi","time"];
+                [~,~,idx] = obj.findKpRampData(chIdx,V0,alpha,beta,obj.IsInverted,Vi,rampTime);
+                obj.warnIfInexact(chIdx,"ramp","KpRampParameter","KpRampTrainInfo",...
+                    rampNames,[V0;alpha;beta;double(obj.IsInverted);Vi;rampTime],idx)
+                if isBm
+                    [~,~,idx] = obj.findKpRampData(chIdx,V0,alpha,beta,obj.IsInverted,Vi,obj.BmTime);
+                    obj.warnIfInexact(chIdx,"BM ramp","KpRampParameter","KpRampTrainInfo",...
+                        rampNames,[V0;alpha;beta;double(obj.IsInverted);Vi;obj.BmTime],idx)
+                end
+            catch
+            end
+        end
+
+        function warnIfInexact(obj,chIdx,label,paramField,infoField,names,req,idx)
+            used = obj.Dataset(chIdx).(paramField){idx};
+            req = double(req(:));
+            used = double(used(:));
+            if numel(used) == numel(req)
+                bad = abs(used - req) > 1e-4 * max(abs(req),1); % (relative; e.g. alpha typed to 6 digits still matches)
+                if ~any(bad)
+                    return
+                end
+                k = find(bad).';
+                diffs = strjoin(arrayfun(@(j) sprintf('%s %.10g->%.10g',names(j),req(j),used(j)),k,'UniformOutput',false),', ');
+            else
+                diffs = 'stored key has a different format';
+            end
+            info = obj.getDatasetCell(chIdx,infoField,idx);
+            if isstruct(info) && isfield(info,'Time')
+                when = info.Time;
+            else
+                when = 'no timestamp';
+            end
+            st = warning('off','backtrace');
+            warning('KpPredistortion:inexactLookup','KP%d %s: no exact trained match, using #%d (%s): %s',...
+                chIdx,label,idx,when,diffs);
+            warning(st);
         end
     end
 end

@@ -28,8 +28,8 @@ KP2Pd2Keysight = slmengine(KP2Pd,V2, 'plot', 'on', 'increasing', 'on');
 
 
 %% Depth to Pd
-trialNumberKP1Kd = 11293;
-trialNumberKP2Kd = 11294;
+trialNumberKP1Kd = 11432;
+trialNumberKP2Kd = 11433;
 
 becExp = loadBecExp(trialNumberKP1Kd);
 k = becExp.KapitzaDirac.DepthOverAmplitude;
@@ -76,11 +76,11 @@ addpath('B:\_Li\Machine Code\LatticeCode\');
 
 
 % =========== User Settings ============
-trialNumberKP1Am = 11308;
-trialNumberKP2Am = 11309; 
+trialNumberKP1Am = 11481;
+trialNumberKP2Am = 11482; 
 
-amSpecFreqKP1 = 807.5;    %kHz 
-amSpecFreqKP2 = 855;      %kHz
+amSpecFreqKP1 = 803.5;    %kHz 
+amSpecFreqKP2 = 852.5;      %kHz
 
 
 % --- KP1 Processing ---
@@ -160,7 +160,7 @@ function [avgMeanVoltage, validCount] = getAverageValidScopeVoltage(becExp, sNam
     end
 
     validCount = length(validMeans);
-    disp(validMeans);
+    % disp(validMeans);
     if validCount > 0
         % Calculate the overall average from the collected segment means
         avgMeanVoltage = mean(validMeans);

@@ -2,8 +2,8 @@ close all
 %% Load Trial and get parameters
 % trialNumber = [8945,8946,8948];
 % trialNumber = [9108,9109,9110]; % Inverted
-trialNumber = 10399; 
-refTrialNumber = 10367;
+trialNumber = 10082; 
+refTrialNumber = 10081;
 %trialNumber = [9117]; % Non-inverted
 % trialNumber=9108
 % trialNumber = 9144;
@@ -28,7 +28,7 @@ ol = OpticalLattice(atom,laser);
 ol.DepthSpec = V0 * ol.RecoilEnergy;
 f0 = ol.HarmonicFrequency;
 isNormalize = false;
-metricName = "StdDev2";
+metricName = "IPR";
 yCenter = 325 ; % previously 325, width of 10? bec center here 456 - 120 (ROI y1 = 120; this is zero pt)
 windowWidth = 10;
 numberWindow = yCenter - windowWidth:yCenter + windowWidth;
