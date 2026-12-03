@@ -2481,9 +2481,13 @@ classdef KpPredistortion < handle
             obj.Scope.startFromEdge
         end
 
-        function setScopeRamp(obj)
+        function setScopeRamp(obj, rampTime)
+
+            if nargin<2
+                rampTime=obj.RampTime;
+            end
             % obj.Scope.Duration = obj.RampTime;
-            if obj.RampTime >= 200e-3
+            if rampTime >= 200e-3
                 obj.Scope.Duration = 500e-3;
             else
                 obj.Scope.Duration = 20e-3;
@@ -2684,7 +2688,8 @@ classdef KpPredistortion < handle
             %level connections.
                 %Maybe this is better with some transient variables that
                 %tell whether something is connected or not. 
-            obj.setScopeRamp
+            obj.setScopeRamp;
+            obj.setScopeRamp;
             % nGrid = obj.NGrid;
             % laserPower = obj.measureLaserPower;
             rampCalib = cell(1,obj.NChannel);
@@ -2703,7 +2708,7 @@ classdef KpPredistortion < handle
 
             %% Training parameters
             nIter0 = itercts;        % How many times to update the waveform
-            P = [0.6,0.6]*2;
+            P = [0.6,0.6];
             eth0 = obj.ErrorThreshold;
 
             obj.setScopeRangeGen(max([InitVal,  EndVal])); %This needs to be modified, to avoid KpRampSpecificParameters
@@ -2848,7 +2853,9 @@ classdef KpPredistortion < handle
 
         function TrainModWaveform(obj, MeanDepth, ModFrequency, ModDepth)
             %% Set parameters
-            obj.setScopeSine
+            obj.setScopeSine;
+            pause(1);
+            obj.setScopeSine;
             laserPower = obj.measureLaserPower;
             rampCalib = cell(1,obj.NChannel);
             for chIdx = 1:obj.NChannel

@@ -28,8 +28,8 @@ KP2Pd2Keysight = slmengine(KP2Pd,V2, 'plot', 'on', 'increasing', 'on');
 
 
 %% Depth to Pd
-trialNumberKP1Kd = 11432;
-trialNumberKP2Kd = 11433;
+trialNumberKP1Kd = 11503;
+trialNumberKP2Kd = 11504;
 
 becExp = loadBecExp(trialNumberKP1Kd);
 k = becExp.KapitzaDirac.DepthOverAmplitude;
@@ -76,11 +76,11 @@ addpath('B:\_Li\Machine Code\LatticeCode\');
 
 
 % =========== User Settings ============
-trialNumberKP1Am = 11481;
-trialNumberKP2Am = 11482; 
+trialNumberKP1Am = 11508;
+trialNumberKP2Am = 11509; 
 
-amSpecFreqKP1 = 803.5;    %kHz 
-amSpecFreqKP2 = 852.5;      %kHz
+amSpecFreqKP1 = 808;    %kHz 
+amSpecFreqKP2 = 859.5;      %kHz
 
 
 % --- KP1 Processing ---
