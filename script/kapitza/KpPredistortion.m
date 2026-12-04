@@ -1474,7 +1474,7 @@ classdef KpPredistortion < handle
             end
         end
 
-        function controlWfl = predictKp(obj,chIdx,V0,f,alpha,beta,nCycle,rampTime,isBm, isrunningExp, bmTime, holdTime, isReference)
+        function controlWfl = predictKp(obj,chIdx,V0,f,alpha,beta,nCycle,rampTime,isBm, isrunningExp, bmTime, holdTime, isReference, isPulseLatt, pulseLattTime, pulseLattDepth)
             % Build the full experimental waveform for one channel:
             %   ramp -> [hold] -> mod (or static reference) -> [bandmapping ramp-down]
             % holdTime    (NEW, s, default 0): hold at the ramp's end value before the mod starts.
@@ -1496,6 +1496,17 @@ classdef KpPredistortion < handle
 
             if nargin<13 || isempty(isReference)
                 isReference = false;
+            end
+
+            if nargin<14 || isempty(isPulseLatt)
+                isPulseLatt=false;
+            end
+            if nargin<15 || isempty(pulseLattTime)
+                pulseLattTime=1e-6;
+            end
+
+            if nargin<16 || isempty(pulseLattDepth)
+                pulseLattDepth=V0;
             end
 
             if isrunningExp
@@ -3829,6 +3840,29 @@ classdef KpPredistortion < handle
             warning('KpPredistortion:inexactLookup','KP%d %s: no exact trained match, using #%d (%s): %s',...
                 chIdx,label,idx,when,diffs);
             warning(st);
+        end
+
+        function controlWfl = predictKpPulse(obj,chIdx,V0,f,alpha, pulseTime, pulseDepth)
+            % (NEW) Static reference segment: constant control at the trained DC level
+            % (from getKpRefData), with exactly as many samples as predictKpMod would
+            % give for the same f and nCycle, so reference and mod runs last equally long.
+            % (New) Static ref segment to 
+            nCycle =0;
+            sr = obj.SamplingRateAwg;
+            yRef = obj.findKpRefData(chIdx,V0,alpha,true);
+            level = obj.refLevel(yRef);
+            T = 1/f;
+            Tpulse=pulseTime+100e-6;
+            nIgnoredCycle = 1; % same bookkeeping as predictKpMod
+            nNew = numel(0:1/sr:(nCycle+2*nIgnoredCycle)/f-1/sr);
+            nRef = nNew - 2*round(T*sr)*nIgnoredCycle;
+            nRefPulse = Tpulse*sr;
+            tList = (0:nRefPulse-1)/sr;
+            tList = (0:nRef-1)/sr;
+            controlWf = InterpolatedWaveform(duration = range(tList),samplingRate=sr);
+            controlWf.SampleData = repmat(level,nRef,1); % column, like predictKpMod's output
+            controlWf.TimeData = tList;
+            controlWfl = WaveformList("1",waveformOrigin={controlWf},samplingRate=sr);
         end
     end
 end

@@ -1,4 +1,4 @@
-function wfl = kpControl(chIdx,V0,f,alpha,beta,nCycle,rampTime,isInverted,initialDepth,isBm, bmTime, holdTime, isReference)
+function wfl = kpControl(chIdx,V0,f,alpha,beta,nCycle,rampTime,isInverted,initialDepth,isBm, bmTime, holdTime, isReference, isPulseLattice, pulseDepth)
 % Trained KP waveform for one AWG channel, as used by the waveform generator.
 %   ramp -> [hold for holdTime] -> modulation (or static reference) -> [BM ramp-down]
 % holdTime    seconds at the ramp's end value before the mod starts (0 = no hold)
@@ -22,7 +22,10 @@ arguments
     bmTime double = 1e-6
     holdTime double = 0
     isReference logical = false
+    isPulseLattice logical = false
+    pulseDepth = initialDepth
 end
+
 persistent kppCache cachePath cacheDate
 
 folderPath = "B:\_Li\_LithiumData\HardwareLogs\KpPredistortionData";
