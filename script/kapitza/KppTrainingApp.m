@@ -191,16 +191,28 @@ classdef KppTrainingApp < handle
             obj.UI.DoRef = uicheckbox(pg,'Text','4. Static reference (no modulation)','Value',false, ...
                 'Tooltip','getKpRefData(V0): each beam held at its DC depth for every alpha (needs the newer KpPredistortion).');
             obj.UI.DoRef.Layout.Row = 5; obj.UI.DoRef.Layout.Column = [1 2];
+            obj.UI.DoPulse = uicheckbox(pg,'Text','5. KP2 pulse levels, depths [Er]','Value',false, ...
+                'Tooltip',['getKpPulseData(V0, depths): trains KP2''s DC level for KP1''s end-of-mod (and reference) depth ' ...
+                '+ each effective pulse depth, for every alpha and inversion of this job. Used when "Use trained KP2 pulse ' ...
+                'levels" is ticked in Settings.']);
+            obj.UI.DoPulse.Layout.Row = 6; obj.UI.DoPulse.Layout.Column = 1;
+            obj.UI.PulseDepths = uieditfield(pg,'text','Value','100', ...
+                'Tooltip','Effective pulse depths V_KP2 - V_KP1 [Er]: one value or a MATLAB expression, e.g. 100 or [50 100 200].');
+            obj.UI.PulseDepths.Layout.Row = 6; obj.UI.PulseDepths.Layout.Column = 2;
             obj.UI.GuessOld = uicheckbox(pg,'Text','Start from stored waveforms (IsGuessUsingOldData)','Value',true, ...
                 'Tooltip','Retraining starts from the stored waveform (few iterations). Untick after recalibrating or if stored waveforms are suspect.');
             obj.UI.GuessOld.Layout.Row = 7; obj.UI.GuessOld.Layout.Column = [1 2];
 
             p = uipanel(right,'Title','Run');
-            pg = uigridlayout(p,[5 1]);
-            pg.RowHeight = {32,32,32,'fit','1x'};
+            pg = uigridlayout(p,[6 1]);
+            pg.RowHeight = {32,32,32,32,'fit','1x'};
             obj.UI.Connect = uibutton(pg,'push','Text','Connect hardware + measure delay', ...
                 'ButtonPushedFcn',@(~,~) obj.onConnect(), ...
                 'Tooltip','setHardware twice, pause, set DelayTimeEstimated, measureDelay (as in kppTraining). Run does this automatically if needed.');
+            obj.UI.Disconnect = uibutton(pg,'push','Text','Disconnect hardware', ...
+                'ButtonPushedFcn',@(~,~) obj.onDisconnect(), ...
+                'Tooltip',['Closes the scope and AWG connections, so the experiment can open the instruments ' ...
+                '(avoids "multiple VISA connection" errors). Also done when the GUI closes. Connect or Run reconnects.']);
             obj.UI.RunNow = uibutton(pg,'push','Text','Run now','FontWeight','bold', ...
                 'ButtonPushedFcn',@(~,~) obj.onRunNow());
             obj.UI.AddQueue = uibutton(pg,'push','Text','Add to queue', ...
@@ -237,8 +249,10 @@ classdef KppTrainingApp < handle
             g.ColumnWidth = {360,'1x'};
 
             p = uipanel(g,'Title','kpControl inputs');
-            pg = uigridlayout(p,[16 2]); pg.ColumnWidth = {170,'1x'};
-            pg.RowHeight = [repmat({22},1,13),{'fit',32,32}];
+            pg = uigridlayout(p,[19 2]); pg.ColumnWidth = {170,'1x'};
+            pg.RowHeight = [repmat({22},1,16),{'fit',32,32}];
+            pg.RowSpacing = 5;
+            try, pg.Scrollable = 'on'; catch, end
             r = 0;
             r=r+1; KppTrainingApp.lab(pg,r,'V0 [Er]');
             obj.UI.PV0 = KppTrainingApp.num(pg,r,10);
@@ -265,9 +279,25 @@ classdef KppTrainingApp < handle
             obj.UI.PBm.Layout.Row = r; obj.UI.PBm.Layout.Column = [1 2];
             r=r+1; KppTrainingApp.lab(pg,r,'BM time [us]');
             obj.UI.PBmTime = KppTrainingApp.num(pg,r,400);
-            r=r+1; KppTrainingApp.lab(pg,r,'Zoom width [us]');
-            obj.UI.PZoom = KppTrainingApp.num(pg,r,10);
-            obj.UI.PZoom.Tooltip = 'Second plot shows the ramp/hold -> mod junction at full resolution.';
+            r=r+1; obj.UI.PPulse = uicheckbox(pg,'Text','Lattice pulse after the mod, then lattices off','Value',false, ...
+                'Tooltip',['kpControl isPulseLattice: KP1 holds its trained end-of-mod level, KP2 goes to KP1 + pulse depth, ' ...
+                'then both beams off for PulseOffTime (Settings). The mod is not changed. Not with bandmapping.']);
+            obj.UI.PPulse.Layout.Row = r; obj.UI.PPulse.Layout.Column = [1 2];
+            r=r+1; KppTrainingApp.lab(pg,r,'Pulse time [us]');
+            obj.UI.PPulseTime = KppTrainingApp.num(pg,r,1);
+            obj.UI.PPulseTime.Tooltip = 'Played in whole AWG samples (5 ns at 200 MS/s).';
+            r=r+1; KppTrainingApp.lab(pg,r,'Pulse depth [Er] (V_KP2 - V_KP1)');
+            obj.UI.PPulseDepth = KppTrainingApp.num(pg,r,100);
+            obj.UI.PPulseDepth.Tooltip = ['Effective lattice during the pulse, same sign convention as V0. Only KP2 changes: ' ...
+                'KP2 = KP1 + depth. E.g. mod ends at KP1 300 / KP2 310 Er, depth 100 -> KP2 400, KP1 stays 300. ' ...
+                'Negative = KP1 dominant (KP2 below KP1).'];
+            r=r+1; KppTrainingApp.lab(pg,r,'Zoom width [us] / on');
+            zg = uigridlayout(pg,[1 2]); zg.Padding = [0 0 0 0]; zg.ColumnSpacing = 4;
+            zg.Layout.Row = r; zg.Layout.Column = 2;
+            obj.UI.PZoom = uieditfield(zg,'numeric','Value',10,'ValueDisplayFormat','%.10g');
+            obj.UI.PZoom.Tooltip = 'Second plot shows this much of the chosen junction at full resolution.';
+            obj.UI.PZoomAt = uidropdown(zg,'Items',{'Mod start','Pulse'},'Value','Mod start', ...
+                'Tooltip','Mod start: ramp/hold -> mod junction. Pulse: mod -> pulse -> off.');
             r=r+1; obj.UI.PNCycle = uilabel(pg,'Text','','WordWrap','on');
             obj.UI.PNCycle.Layout.Row = r; obj.UI.PNCycle.Layout.Column = [1 2];
             r=r+1;
@@ -279,17 +309,23 @@ classdef KppTrainingApp < handle
                 'ButtonPushedFcn',@(~,~) obj.onCopyCall());
             obj.UI.CopyCall.Layout.Row = r; obj.UI.CopyCall.Layout.Column = 2;
             r=r+1;
-            obj.UI.CheckTiming = uibutton(pg,'push','Text','Check KP1-KP2 timing on scope', ...
+            obj.UI.CheckTiming = uibutton(pg,'push','Text','Check mod timing (scope)', ...
                 'ButtonPushedFcn',@(~,~) obj.onCheckTiming(), ...
                 'Tooltip','checkKpTiming(V0,f,alpha,beta): plays the mod segments as kpControl builds them and measures the timing between the beams. Needs hardware.');
-            obj.UI.CheckTiming.Layout.Row = r; obj.UI.CheckTiming.Layout.Column = [1 2];
+            obj.UI.CheckTiming.Layout.Row = r; obj.UI.CheckTiming.Layout.Column = 1;
+            obj.UI.CheckPulse = uibutton(pg,'push','Text','Check pulse (scope)', ...
+                'ButtonPushedFcn',@(~,~) obj.onCheckPulse(), ...
+                'Tooltip',['checkKpPulse(V0, alpha, beta, ramp time, pulse time, pulse depth): plays the pulse after a 10 us hold at ' ...
+                'the trained end-of-mod levels, with the levels kpControl uses, and measures each level in Er, the effective depth, ' ...
+                'pulse width and the KP1-KP2 turn-off timing left after PulseSkew. Offers to apply it. Needs hardware.']);
+            obj.UI.CheckPulse.Layout.Row = r; obj.UI.CheckPulse.Layout.Column = 2;
 
             rg = uigridlayout(g,[3 1]);
             rg.RowHeight = {'1x','1x',110};
             obj.UI.AxFull = uiaxes(rg);
             title(obj.UI.AxFull,'Whole waveform (envelope)'); xlabel(obj.UI.AxFull,'t [ms]'); ylabel(obj.UI.AxFull,'AWG [V]');
             obj.UI.AxZoom = uiaxes(rg);
-            title(obj.UI.AxZoom,'Junction into the modulation'); xlabel(obj.UI.AxZoom,'t [us]'); ylabel(obj.UI.AxZoom,'AWG [V]');
+            title(obj.UI.AxZoom,'Junction (zoom)'); xlabel(obj.UI.AxZoom,'t [us]'); ylabel(obj.UI.AxZoom,'AWG [V]');
             obj.UI.PInfo = uitextarea(rg,'Editable','off','FontName','Consolas');
         end
 
@@ -299,8 +335,8 @@ classdef KppTrainingApp < handle
 
             % ---------- left ----------
             p = uipanel(g,'Title','Files, calibration, delay, hardware');
-            pg = uigridlayout(p,[13 3]); pg.ColumnWidth = {200,'1x',80};
-            pg.RowHeight = repmat({22},1,13);
+            pg = uigridlayout(p,[15 3]); pg.ColumnWidth = {200,'1x',80};
+            pg.RowHeight = repmat({22},1,15);
             KppTrainingApp.lab(pg,1,'Data folder (load)');
             obj.UI.Folder = uieditfield(pg,'text','Value',char(obj.DefaultFolder), ...
                 'Tooltip','Where "Load latest" looks. Training saves where KpPredistortion.saveObj says (same folder unless you changed it).');
@@ -331,6 +367,15 @@ classdef KppTrainingApp < handle
                 'Tooltip',['IsSaveErrorHistory: stores every iteration''s error with each mod waveform so the convergence ' ...
                 'rate per frequency can be analysed. Off = only the best error (normal operation).']);
             obj.UI.SaveHist.Layout.Row = 13; obj.UI.SaveHist.Layout.Column = [1 3];
+            KppTrainingApp.lab(pg,14,'Pulse: lattices-off time [us]');
+            obj.UI.PulseOff = KppTrainingApp.num(pg,14,100);
+            obj.UI.PulseOff.Tooltip = 'PulseOffTime: both beams at -1 V (VoltageRange(1)) for this long after a lattice pulse, ending the waveform.';
+            KppTrainingApp.lab(pg,15,'Pulse: KP1-KP2 skew [ns]');
+            obj.UI.PulseSkew = uieditfield(pg,'text','Value','auto');
+            obj.UI.PulseSkew.Layout.Row = 15; obj.UI.PulseSkew.Layout.Column = 2;
+            obj.UI.PulseSkew.Tooltip = ['PulseSkew: KP1 - KP2 delay of the light, used to switch both beams off together after the pulse ' ...
+                '(positive = KP1 later, so KP1 is switched off earlier; the mod is never changed). ' ...
+                '"auto" = from measureDelay (as the mod training); 0 = no correction; or the value "Check pulse" measures.'];
 
             % ---------- right ----------
             p = uipanel(g,'Title','Convergence, grid defaults, advanced');
@@ -379,6 +424,10 @@ classdef KppTrainingApp < handle
             obj.UI.Beta.Tooltip = 'Part of every training key: changing it means new waveforms are trained and looked up separately.';
             KppTrainingApp.lab(pg,14,'Training window SineDuration [us]');
             obj.UI.SineDur = KppTrainingApp.num(pg,14,80);
+            obj.UI.TrainedPulse = uicheckbox(pg,'Text','Use trained KP2 pulse levels (IsTrainedPulseLevel)','Value',false, ...
+                'Tooltip',['On: KP2''s pulse level comes from Train stage 5 (interpolated between trained depths; error if ' ...
+                'outside them). Off: from the static calibration. KP1 always holds its trained end-of-mod level.']);
+            obj.UI.TrainedPulse.Layout.Row = 15; obj.UI.TrainedPulse.Layout.Column = [1 3];
 
             bg = uigridlayout(pg,[1 2]); bg.Padding = [0 0 0 0];
             bg.Layout.Row = 16; bg.Layout.Column = [1 3];
@@ -411,7 +460,9 @@ classdef KppTrainingApp < handle
                 u.FilterErr,'IsFilterError','kpp'; u.FilterFreq,'Filter cutoff [MHz]','kpp'; ...
                 u.EdgeTime,'EdgeTime [us]','kpp'; u.AlphaMax,'AlphaMaximum','kpp'; u.NGrid,'NGrid','kpp'; ...
                 u.FMin,'FrequencyRange min [MHz]','kpp'; u.FMax,'FrequencyRange max [MHz]','kpp'; ...
-                u.Beta,'Beta','kpp'; u.SineDur,'SineDuration [us]','kpp'};
+                u.Beta,'Beta','kpp'; u.SineDur,'SineDuration [us]','kpp'; ...
+                u.PulseOff,'PulseOffTime [us]','kpp'; u.PulseSkew,'PulseSkew [ns]','kpp'; ...
+                u.TrainedPulse,'IsTrainedPulseLevel','kpp'};
             for ii = 1:size(items,1)
                 label = items{ii,2};
                 kind = items{ii,3};
@@ -424,23 +475,29 @@ classdef KppTrainingApp < handle
             g = uigridlayout(tab,[3 1]);
             g.RowHeight = {60,'1x',32};
             obj.UI.DsInfo = uilabel(g,'Text','No file loaded','WordWrap','on','VerticalAlignment','top');
-            tg = uigridlayout(g,[1 2]); tg.Padding = [0 0 0 0];
-            tg.ColumnWidth = {'1x','1x'};
+            tg = uigridlayout(g,[1 3]); tg.Padding = [0 0 0 0];
+            tg.ColumnWidth = {'1x','1x','1.2x'};
             tip = ['entry #: index of the stored waveform kpControl uses for this point (the newest copy). ' ...
                 'Errors: best normalised RMS error from training, n/a for entries trained before records were kept.'];
             obj.UI.ModTable = uitable(tg,'ColumnName',{'V0','f [MHz]','alpha','beta','copies','entry #','KP1 error','KP2 error','trained'}, ...
                 'RowName',{},'Data',cell(0,9),'Tooltip',tip);
             obj.UI.RampTable = uitable(tg,'ColumnName',{'V0','alpha','beta','inverted','Vi','ramp [ms]','copies','entry #','KP1 error','KP2 error','trained'}, ...
                 'RowName',{},'Data',cell(0,11),'Tooltip',tip);
+            obj.UI.PulseTable = uitable(tg,'ColumnName',{'KP2 depth [Er]','level [V]','calib. [V]','used for','entry #','error','trained'}, ...
+                'RowName',{},'Data',cell(0,7),'Tooltip', ...
+                ['Trained KP2 pulse levels (Train stage 5), newest entry per depth. calib. = static calibration level; ' ...
+                'used for = the V0, alpha, start (Vi inverted / non-inverted, or after the reference) and pulse depth that ' ...
+                'need this KP2 depth; error = best relative PD error. Used when "Use trained KP2 pulse levels" is ticked.']);
 
-            bg = uigridlayout(g,[1 8]); bg.Padding = [0 0 0 0];
-            bg.ColumnWidth = {110,110,'1x',120,120,135,125,140};
+            bg = uigridlayout(g,[1 9]); bg.Padding = [0 0 0 0];
+            bg.ColumnWidth = {110,110,'1x',120,120,135,125,125,140};
             obj.UI.LoadLatest = uibutton(bg,'push','Text','Load latest','ButtonPushedFcn',@(~,~) obj.loadLatest());
             obj.UI.LoadFile = uibutton(bg,'push','Text','Load file...','ButtonPushedFcn',@(~,~) obj.onLoadFile());
             uilabel(bg,'Text','KP1 entries shown (KP2 is trained alongside).');
             obj.UI.ClrMod = uibutton(bg,'push','Text','Clear mod data','ButtonPushedFcn',@(~,~) obj.onClear("mod"));
             obj.UI.ClrRamp = uibutton(bg,'push','Text','Clear ramp data','ButtonPushedFcn',@(~,~) obj.onClear("ramp"));
             obj.UI.ClrRef = uibutton(bg,'push','Text','Clear reference data','ButtonPushedFcn',@(~,~) obj.onClear("ref"));
+            obj.UI.ClrPulse = uibutton(bg,'push','Text','Clear pulse levels','ButtonPushedFcn',@(~,~) obj.onClear("pulse"));
             obj.UI.Dedupe = uibutton(bg,'push','Text','Remove duplicates','ButtonPushedFcn',@(~,~) obj.onDedupe(), ...
                 'Tooltip','removeDuplicateEntries: keep the newest copy of each key (needs a class version that has it).');
             obj.UI.UpdRamp = uibutton(bg,'push','Text','UpdateKpRampDataset','ButtonPushedFcn',@(~,~) obj.onUpdateRampDataset(), ...
@@ -616,6 +673,7 @@ classdef KppTrainingApp < handle
                 case "mod",  m = 'ClearKpDataset';     what = 'ALL trained modulation waveforms (and their records)';
                 case "ramp", m = 'ClearKpRampDataset'; what = 'ALL trained ramps';
                 case "ref",  m = 'ClearKpRefDataset';  what = 'ALL static reference waveforms';
+                case "pulse", m = 'ClearKpPulseDataset'; what = 'ALL trained KP2 pulse levels';
             end
             if ~ismethod(obj.Kpp,m)
                 uialert(obj.UI.Fig,"This KpPredistortion version has no " + m + ".",'Not available');
@@ -682,6 +740,10 @@ classdef KppTrainingApp < handle
             s = sprintf(['wfl = kpControl(chIdx, %.10g, %.10g, %.10g, %.10g, %d, %.10g, %s, %.10g, %s, %.10g, %.10g, %s); ' ...
                 '%% nCycle = round(modTime*f)'], p.V0, p.f, p.alpha, p.beta, p.nCycle, p.RampTime, ...
                 KppTrainingApp.tf(p.IsInverted), p.Vi, KppTrainingApp.tf(p.IsBm), p.BmTime, p.Hold, KppTrainingApp.tf(p.IsRef));
+            if p.IsPulse
+                s = strrep(s, sprintf('%s); %%',KppTrainingApp.tf(p.IsRef)), ...
+                    sprintf('%s, true, %.10g, %.10g); %%',KppTrainingApp.tf(p.IsRef),p.PulseTime,p.PulseDepth));
+            end
             clipboard('copy',s);
             obj.log("Copied: " + s);
         end
@@ -707,12 +769,87 @@ classdef KppTrainingApp < handle
             obj.setBusy(false);
         end
 
+        function onDisconnect(obj)
+            if ~obj.requireKpp(), return, end
+            obj.setBusy(true,"Disconnecting hardware...");
+            try
+                obj.disconnectHardware();
+            catch ME
+                obj.fail(ME);
+            end
+            obj.setBusy(false);
+        end
+
+        function onCheckPulse(obj)
+            if ~obj.requireKpp(), return, end
+            if ~ismethod(obj.Kpp,'checkKpPulse')
+                uialert(obj.UI.Fig,'This KpPredistortion version has no checkKpPulse.','Not available');
+                return
+            end
+            p = obj.previewParams();
+            k = obj.Kpp;
+            saved = struct('IsInverted',k.IsInverted,'InitialDepth',k.InitialDepth);
+            restore = onCleanup(@() KppTrainingApp.setProps(k,saved)); %#ok<NASGU>
+            obj.setBusy(true,"Checking the pulse on the scope...");
+            r = [];
+            try
+                obj.applySettingsToKpp();
+                if ~obj.IsHardwareReady
+                    obj.connectHardware();
+                end
+                k.IsInverted = p.IsInverted;      % mod-end depths as kpControl computes them
+                k.InitialDepth = p.Vi;
+                r = k.checkKpPulse(p.V0,p.alpha,p.beta,p.RampTime,p.PulseTime,p.PulseDepth,false);
+                obj.log(sprintf("Pulse check %.4g ns @ %+.4g Er: KP1 hold %.4g Er asked / ~%.4g measured, KP2 before %.4g / ~%.4g, KP2 pulse %.4g / ~%.4g (%s) -> effective ~%+.4g Er; KP2 pulse width %.1f ns", ...
+                    p.PulseTime*1e9,p.PulseDepth,r.Depths(1),r.Er(1),r.Depths(2),r.Er(2),r.Depths(3),r.Er(3),r.LevelSource(2),r.EffDepth,r.PulseWidth*1e9));
+                obj.log(sprintf("KP1-KP2 timing: turn-on %.1f ns (uncorrected), turn-off %.1f ns with %.1f ns applied (%s) -> suggested PulseSkew %.1f ns", ...
+                    r.OnSkew*1e9,r.Residual*1e9,r.Applied*1e9,r.SkewSource,r.Skew*1e9));
+            catch ME
+                obj.fail(ME);
+            end
+            obj.setBusy(false);
+            clear restore                         % IsInverted / InitialDepth back as they were
+            if isempty(r) || ~isfinite(r.Skew), return, end
+            sr = k.SamplingRateAwg;
+            if ~isfield(r,'NShift')   % older checkKpPulse
+                r.NShift = round(r.Applied*sr); r.SkewNominal = r.Applied;
+            end
+            nNew = round(r.Skew*sr);
+            same = "";
+            if nNew == r.NShift
+                same = sprintf("\n(%.1f ns also rounds to %d AWG samples, so the waveform will not change",r.Skew*1e9,nNew);
+                if r.SkewSource == "measureDelay"
+                    same = same + "; it only stops following future measureDelay results";
+                end
+                same = same + ".)";
+            end
+            sel = uiconfirm(obj.UI.Fig,sprintf(['KP1 switch-off advance set to %.1f ns (%s = %.1f ns, rounded to %d AWG samples).\n' ...
+                'KP1 photodiode shows its switch-off %.1f ns %s KP2''s.\n' ...
+                'Adjust PulseSkew to %.1f ns to correct this? kpControl uses it once the object is saved to a new KppData file.%s'], ...
+                r.Applied*1e9,r.SkewSource,r.SkewNominal*1e9,r.NShift,abs(r.Residual)*1e9, ...
+                KppTrainingApp.ifelse(r.Residual >= 0,'after','before'),r.Skew*1e9,same),'Pulse timing', ...
+                'Options',{'Apply and save file','Apply only','Keep current'},'DefaultOption',3);
+            if strcmp(sel,'Keep current'), return, end
+            old = obj.UI.PulseSkew.Value;
+            obj.UI.PulseSkew.Value = sprintf('%.4g',r.Skew*1e9);
+            obj.applySettingsToKpp();
+            obj.log(sprintf("Settings: PulseSkew [ns] %s -> %s (from the pulse check)",old,obj.UI.PulseSkew.Value));
+            if strcmp(sel,'Apply and save file')
+                obj.runSimple("saveObj",@() obj.Kpp.saveObj());
+            end
+        end
+
         function onClose(obj)
             if obj.IsBusy
                 uialert(obj.UI.Fig,'Training is running. Use "Stop after current step" and close when idle.','Busy');
                 return
             end
             obj.savePrefs();
+            % (NEW) release the instruments so the experiment can open them
+            try
+                obj.disconnectHardware();
+            catch
+            end
             delete(obj.UI.Fig);
         end
     end
@@ -840,6 +977,18 @@ classdef KppTrainingApp < handle
                 if job.IsCustom, k.AlphaListOverride = alphaUnique; end
                 obj.stage("Static reference","ref",@() k.getKpRefData(job.V0));
             end
+            % 5. (NEW) KP2 pulse levels (each inversion: KP1's end depth depends on it)
+            if KppTrainingApp.isOn(job.DoPulse)
+                if ~ismethod(k,'getKpPulseData')
+                    error('KppApp:noPulse','This KpPredistortion version has no getKpPulseData.');
+                end
+                if job.IsCustom, k.AlphaListOverride = alphaUnique; end
+                for inv = invList
+                    k.IsInverted = inv;
+                    obj.stage(sprintf("KP2 pulse levels (%s, depths %s Er)",KppTrainingApp.invName(inv), ...
+                        strjoin(string(job.PulseDepths)," ")),"pulse",@() k.getKpPulseData(job.V0,job.PulseDepths));
+                end
+            end
         end
 
         function stage(obj,name,key,fcn)
@@ -848,7 +997,7 @@ classdef KppTrainingApp < handle
             obj.checkStop();
             switch key
                 case {"ramp","bm"}, eth = obj.UI.EthRamp.Value;
-                case "ref",         eth = obj.UI.EthRef.Value;
+                case {"ref","pulse"}, eth = obj.UI.EthRef.Value;
                 otherwise,          eth = obj.UI.Eth.Value;
             end
             k.ErrorThreshold = eth;
@@ -884,6 +1033,9 @@ classdef KppTrainingApp < handle
             if job.DoBm,   keys(end+1) = "bm";   tot(end+1) = nV0*nAu*nInv; end
             if job.DoMod,  keys(end+1) = "mod";  tot(end+1) = nV0*nMod; end
             if job.DoRef,  keys(end+1) = "ref";  tot(end+1) = nV0*nAu; end
+            if KppTrainingApp.isOn(job.DoPulse)   % at most this many (equal depths are trained once)
+                keys(end+1) = "pulse"; tot(end+1) = nV0*nAu*nInv*2*numel(job.PulseDepths);
+            end
             obj.Prog = struct('Keys',keys,'Done',zeros(size(tot)),'Total',tot, ...
                 'T0',zeros(size(tot),'uint64'),'Started',false(size(tot)));
         end
@@ -917,6 +1069,10 @@ classdef KppTrainingApp < handle
             end
             txt = sprintf("%s: point %d/%d (%s) | error KP1 %.2g, KP2 %.2g", ...
                 KppTrainingApp.stageName(obj.CurStage),d,n,pt,st.Error(1),st.Error(end));
+            if isfield(st,'Depth')   % (NEW) KP2 pulse levels
+                txt = sprintf("%s: point %d/%d (KP2 %.4g Er) | error %.2g", ...
+                    KppTrainingApp.stageName(obj.CurStage),d,n,st.Depth,st.Error(end));
+            end
             if obj.Prog.Started(i) && n > d
                 txt = txt + sprintf(" | ~%.1f min left in this stage",toc(obj.Prog.T0(i))/d*(n-d)/60);
             end
@@ -943,6 +1099,32 @@ classdef KppTrainingApp < handle
             obj.UI.HwInfo.Text = "Hardware: connected " + string(datetime('now','Format','HH:mm')) + ...
                 KppTrainingApp.ifelse(obj.UI.MeasureDelay.Value," (delay measured)"," (delay NOT measured this session)");
             obj.log("Hardware ready.");
+        end
+
+        function disconnectHardware(obj)
+            % (NEW) Close the scope / AWG connections held by the loaded kpp
+            k = obj.Kpp;
+            if isempty(k), return, end
+            if ismethod(k,'disconnectHardware')
+                k.disconnectHardware();
+            else
+                % older class without the method: release the driver objects directly
+                for name = ["Scope","PulseAwg","MainAwg"]
+                    try
+                        dev = k.(name);
+                        if ~isempty(dev) && ismethod(dev,'disconnect'), dev.disconnect; end
+                        if ~isempty(dev) && isa(dev,'handle') && isvalid(dev), delete(dev); end
+                    catch
+                    end
+                end
+            end
+            wasReady = obj.IsHardwareReady;
+            obj.IsHardwareReady = false;
+            if isfield(obj.UI,'HwInfo') && isvalid(obj.UI.HwInfo)
+                obj.UI.HwInfo.Text = "Hardware: disconnected " + string(datetime('now','Format','HH:mm')) + ...
+                    " (Connect or Run reconnects)";
+            end
+            obj.log(KppTrainingApp.ifelse(wasReady,"Hardware disconnected.","Hardware disconnected (was not marked connected)."));
         end
 
         function runSimple(obj,name,fcn)
@@ -995,14 +1177,24 @@ classdef KppTrainingApp < handle
             j.DoBm = obj.UI.DoBm.Value;
             j.DoMod = obj.UI.DoMod.Value;
             j.DoRef = obj.UI.DoRef.Value;
+            j.DoPulse = obj.UI.DoPulse.Value;
+            j.PulseDepths = [];
             j.BmTime = obj.UI.BmTime.Value * 1e-6;
             j.BmLowPass = obj.UI.BmLowPass.Value;
             j.GuessOld = obj.UI.GuessOld.Value;
             j.Status = "";
             j.Progress = "";
-            if ~(j.DoRamp || j.DoBm || j.DoMod || j.DoRef)
+            if ~(j.DoRamp || j.DoBm || j.DoMod || j.DoRef || j.DoPulse)
                 msg = "Tick at least one stage.";
                 return
+            end
+            if j.DoPulse
+                [pdl,okP] = str2num(obj.UI.PulseDepths.Value); %#ok<ST2NM>
+                if ~okP || isempty(pdl) || any(~isfinite(pdl))
+                    msg = "The pulse depth list could not be evaluated to numbers.";
+                    return
+                end
+                j.PulseDepths = pdl(:).';
             end
             if j.IsCustom
                 [a,okA] = str2num(char(j.AlphaExpr)); %#ok<ST2NM>
@@ -1038,6 +1230,10 @@ classdef KppTrainingApp < handle
             obj.UI.DoBm.Value = j.DoBm;
             obj.UI.DoMod.Value = j.DoMod;
             obj.UI.DoRef.Value = j.DoRef;
+            obj.UI.DoPulse.Value = KppTrainingApp.isOn(j.DoPulse);
+            if KppTrainingApp.isOn(j.DoPulse)
+                obj.UI.PulseDepths.Value = char(strjoin(string(j.PulseDepths)," "));
+            end
             obj.UI.BmTime.Value = j.BmTime*1e6;
             obj.UI.BmLowPass.Value = j.BmLowPass;
             obj.UI.GuessOld.Value = j.GuessOld;
@@ -1050,6 +1246,7 @@ classdef KppTrainingApp < handle
             if j.DoBm,   st(end+1) = "BM"; end
             if j.DoMod,  st(end+1) = "mod"; end
             if j.DoRef,  st(end+1) = "ref"; end
+            if KppTrainingApp.isOn(j.DoPulse), st(end+1) = "pulse " + strjoin(string(j.PulseDepths)," "); end
             if j.IsCustom
                 gridTxt = sprintf("alpha %s, f %s MHz%s",j.AlphaExpr,j.FreqExpr,KppTrainingApp.ifelse(j.IsPaired," (paired)",""));
             else
@@ -1068,6 +1265,7 @@ classdef KppTrainingApp < handle
                 if j.DoBm,   st(end+1) = "BM"; end %#ok<AGROW>
                 if j.DoMod,  st(end+1) = "mod"; end %#ok<AGROW>
                 if j.DoRef,  st(end+1) = "ref"; end %#ok<AGROW>
+                if KppTrainingApp.isOn(j.DoPulse), st(end+1) = "pulse"; end %#ok<AGROW>
                 if j.IsCustom
                     a = char(j.AlphaExpr); f = char(j.FreqExpr); c = KppTrainingApp.ifelse(j.IsPaired,'paired','grid');
                 else
@@ -1163,6 +1361,10 @@ classdef KppTrainingApp < handle
             p.IsBm = obj.UI.PBm.Value;
             p.BmTime = obj.UI.PBmTime.Value*1e-6;
             p.Zoom = obj.UI.PZoom.Value*1e-6;
+            p.IsPulse = obj.UI.PPulse.Value;
+            p.PulseTime = obj.UI.PPulseTime.Value*1e-6;
+            p.PulseDepth = obj.UI.PPulseDepth.Value;
+            p.ZoomAt = string(obj.UI.PZoomAt.Value);
             obj.updateNCycle();
         end
 
@@ -1192,21 +1394,66 @@ classdef KppTrainingApp < handle
             hold(ax,'off'); legend(ax,{'KP1','KP2'},'Location','best');
             xlabel(ax,'t [ms]'); ylabel(ax,'AWG [V]'); title(ax,'Whole waveform (envelope)');
 
+            % (NEW) lattice pulse: levels, samples and edge-timing trim per channel
+            pulse = [];
+            if p.IsPulse
+                pulse = cell(1,2);
+                for ch = 1:2
+                    ws = warning('off','all');             % its warnings are already in the lookup text below
+                    pulse{ch} = obj.Kpp.getKpPulseInfo(ch,p.V0,p.alpha,p.beta,p.IsRef,p.nCycle,p.PulseTime,p.PulseDepth);
+                    warning(ws);
+                    q = pulse{ch};
+                    v = double(y{ch}(:));
+                    lev = NaN;
+                    if q.NOn > 0, lev = v(end - q.NOff); end   % the level actually in the waveform
+                    src = q.LevelSource;
+                    if ch == 1   % predictKp fills KP1's trained end level in itself
+                        src = KppTrainingApp.ifelse(p.IsRef && p.nCycle > 0,"trained reference","trained ramp end");
+                    end
+                    info(end+1,1) = sprintf("KP%d after the mod: %.4g Er -> %.4g Er = %.5g V (%s) for %d samples (%.4g ns), then off (%.4g V) for %d samples", ...
+                        ch,q.EndDepth(ch),q.Depth,lev,src,q.NOn,q.NOn/sr*1e9,q.OffLevel,q.NOff); %#ok<AGROW>
+                end
+                info(end+1,1) = sprintf("Pulse: V_KP2 - V_KP1 = %.4g - %.4g = %+.4g Er for %.4g ns (end of mod: %+.4g Er)", ...
+                    pulse{2}.PulseDepths(2),pulse{2}.PulseDepths(1),p.PulseDepth,pulse{2}.PulseTime*1e9, ...
+                    pulse{2}.EndDepth(2) - pulse{2}.EndDepth(1));
+                info(end+1,1) = sprintf("Turn-off timing: KP1 switched off %d samples %s KP2 (KP1-KP2 skew %.4g ns from %s); the mod is not changed", ...
+                    abs(pulse{1}.NShift),KppTrainingApp.ifelse(pulse{1}.NShift >= 0,"before","after"),pulse{1}.Skew*1e9,pulse{1}.SkewSource);
+            end
+
             ax = obj.UI.AxZoom; cla(ax); hold(ax,'on');
-            t0 = p.RampTime + p.Hold;      % start of the mod / reference segment
+            isPulseZoom = p.IsPulse && p.ZoomAt == "Pulse";
+            if isPulseZoom
+                % end of the mod = start of the KP2 pulse (same sample on both channels)
+                t0 = (numel(y{2}) - pulse{2}.NOn - pulse{2}.NOff)/sr;
+                xl = 't - pulse start [us]'; tl = 'Mod -> pulse -> lattices off';
+            else
+                t0 = p.RampTime + p.Hold;      % start of the mod / reference segment
+                xl = 't - (ramp + hold) [us]'; tl = 'Junction into the modulation';
+            end
             for ch = 1:2
                 v = double(y{ch}(:));
                 i0 = max(1,round((t0 - 0.3*p.Zoom)*sr)); i1 = min(numel(v),round((t0 + 0.7*p.Zoom)*sr));
                 tt = ((i0:i1)-1)/sr;
-                plot(ax,(tt - t0)*1e6,v(i0:i1),'Color',cols(ch,:));
+                if isPulseZoom
+                    stairs(ax,(tt - t0)*1e6,v(i0:i1),'Color',cols(ch,:));   % sample-and-hold, as the AWG plays it
+                else
+                    plot(ax,(tt - t0)*1e6,v(i0:i1),'Color',cols(ch,:));
+                end
             end
             xline(ax,0,'k:');
+            if isPulseZoom
+                xline(ax,pulse{1}.PulseTime*1e6,'k:');
+            end
             hold(ax,'off');
-            xlabel(ax,'t - (ramp + hold) [us]'); ylabel(ax,'AWG [V]'); title(ax,'Junction into the modulation');
+            xlabel(ax,xl); ylabel(ax,'AWG [V]'); title(ax,tl);
 
             seg = KppTrainingApp.ifelse(p.IsRef,"static reference","modulation");
             head = sprintf("ramp %.4g ms + hold %.4g ms + %s %d cycles (%.4g ms)%s", p.RampTime*1e3, p.Hold*1e3, ...
                 seg, p.nCycle, p.nCycle/p.f*1e3, KppTrainingApp.ifelse(p.IsBm,sprintf(" + BM %.4g us",p.BmTime*1e6),""));
+            if p.IsPulse
+                head = head + sprintf(" + pulse %.4g ns at %+.4g Er (KP2 only) + off %.4g us", pulse{2}.PulseTime*1e9, p.PulseDepth, ...
+                    obj.Kpp.PulseOffTime*1e6);
+            end
             if isempty(msgs)
                 msgs = "Lookup: all trained waveforms matched exactly.";
             end
@@ -1241,6 +1488,9 @@ classdef KppTrainingApp < handle
                 end
                 if ~contains(class(k),'KpPredistortion')   % KpPredistortion or a renamed version
                     error('KppApp:badFile','The file does not contain a KpPredistortion object called kpp.');
+                end
+                if ~isempty(obj.Kpp) && obj.IsHardwareReady
+                    obj.disconnectHardware();   % (NEW) don't leave the old object holding the instruments
                 end
                 obj.Kpp = k;
                 obj.DataPath = path;
@@ -1291,9 +1541,22 @@ classdef KppTrainingApp < handle
             u.FMin.Value = fr(1)/1e6; u.FMax.Value = fr(end)/1e6;
             u.Beta.Value = KppTrainingApp.getp(k,'Beta',u.Beta.Value);
             u.SineDur.Value = KppTrainingApp.getp(k,'SineDuration',u.SineDur.Value*1e-6)*1e6;
+            u.PulseOff.Value = KppTrainingApp.getp(k,'PulseOffTime',u.PulseOff.Value*1e-6)*1e6;
+            u.PulseOff.Enable = isprop(k,'PulseOffTime');
+            u.PulseSkew.Value = KppTrainingApp.skewText(KppTrainingApp.getp(k,'PulseSkew',NaN));
+            u.PulseSkew.Enable = isprop(k,'PulseSkew');
+            hasPulse = ismethod(k,'getKpPulseInfo');
+            u.PPulse.Enable = hasPulse;
+            if ~hasPulse, u.PPulse.Value = false; end
+            u.CheckPulse.Enable = ismethod(k,'checkKpPulse');
             u.PBeta.Value = u.Beta.Value;
             u.DoRef.Enable = ismethod(k,'getKpRefData');
             if ~ismethod(k,'getKpRefData'), u.DoRef.Value = false; end
+            u.DoPulse.Enable = ismethod(k,'getKpPulseData');
+            if ~ismethod(k,'getKpPulseData'), u.DoPulse.Value = false; end
+            u.TrainedPulse.Value = logical(KppTrainingApp.getp(k,'IsTrainedPulseLevel',false));
+            u.TrainedPulse.Enable = isprop(k,'IsTrainedPulseLevel');
+            u.ClrPulse.Enable = ismethod(k,'ClearKpPulseDataset');
             u.PRef.Enable = ismethod(k,'predictKpRef');
             u.CheckTiming.Enable = ismethod(k,'checkKpTiming');
             u.Dedupe.Enable = ismethod(k,'removeDuplicateEntries');
@@ -1323,6 +1586,10 @@ classdef KppTrainingApp < handle
             KppTrainingApp.setp(k,'FrequencyRange',[u.FMin.Value, u.FMax.Value]*1e6);
             KppTrainingApp.setp(k,'Beta',u.Beta.Value);
             KppTrainingApp.setp(k,'SineDuration',u.SineDur.Value*1e-6);
+            KppTrainingApp.setp(k,'PulseOffTime',u.PulseOff.Value*1e-6);
+            KppTrainingApp.setp(k,'IsTrainedPulseLevel',u.TrainedPulse.Value);
+            KppTrainingApp.setp(k,'PulseSkew',KppTrainingApp.skewValue(u.PulseSkew.Value));
+            u.PulseSkew.Value = KppTrainingApp.skewText(KppTrainingApp.getp(k,'PulseSkew',NaN)); % show what is used
         end
 
         function refreshDataset(obj)
@@ -1342,8 +1609,9 @@ classdef KppTrainingApp < handle
                 [rt,nru] = KppTrainingApp.keyTable(D,'KpRampParameter','KpRampTrainInfo',1:6,[1 1 1 1 1 1e3]);
                 obj.UI.ModTable.Data = mt;
                 obj.UI.RampTable.Data = rt;
-                lines(end+1) = sprintf("Mod: %d entries (%d distinct points)   Ramp: %d entries (%d distinct)   Reference: %d entries", ...
-                    nm,nmu,nr,nru,nref);
+                [obj.UI.PulseTable.Data,npl] = KppTrainingApp.pulseTable(k);
+                lines(end+1) = sprintf("Mod: %d entries (%d distinct points)   Ramp: %d entries (%d distinct)   Reference: %d entries   KP2 pulse levels: %d depths", ...
+                    nm,nmu,nr,nru,nref,npl);
                 lines(end+1) = sprintf("SamplingRateAwg %.4g MS/s, SineDuration %.4g us, Beta %g", ...
                     k.SamplingRateAwg/1e6,k.SineDuration*1e6,k.Beta);
             catch ME
@@ -1365,8 +1633,8 @@ classdef KppTrainingApp < handle
         function setBusy(obj,tf,msg)
             obj.IsBusy = tf;
             u = obj.UI;
-            btns = [u.Connect u.RunNow u.RunQueue u.Preview u.CheckTiming u.LoadLatest u.LoadFile ...
-                u.ClrMod u.ClrRamp u.ClrRef u.Dedupe u.UpdRamp u.QRemove u.QClear u.QLoad u.ToWs];
+            btns = [u.Connect u.Disconnect u.RunNow u.RunQueue u.Preview u.CheckTiming u.CheckPulse u.LoadLatest u.LoadFile ...
+                u.ClrMod u.ClrRamp u.ClrRef u.ClrPulse u.Dedupe u.UpdRamp u.QRemove u.QClear u.QLoad u.ToWs];
             if tf
                 set(btns,'Enable','off');
                 u.Stop.Enable = 'on';
@@ -1378,8 +1646,10 @@ classdef KppTrainingApp < handle
                 set(btns,'Enable','on');
                 if ~isempty(obj.Kpp)    % keep features the loaded class lacks disabled
                     u.CheckTiming.Enable = ismethod(obj.Kpp,'checkKpTiming');
+                    u.CheckPulse.Enable = ismethod(obj.Kpp,'checkKpPulse');
                     u.Dedupe.Enable = ismethod(obj.Kpp,'removeDuplicateEntries');
                     u.ClrRef.Enable = ismethod(obj.Kpp,'ClearKpRefDataset');
+                    u.ClrPulse.Enable = ismethod(obj.Kpp,'ClearKpPulseDataset');
                 end
                 u.Stop.Enable = 'off';
                 u.StopPoint.Enable = 'off';
@@ -1426,12 +1696,15 @@ classdef KppTrainingApp < handle
                 s.GridSource = u.GridSource.Value; s.AlphaExpr = u.AlphaExpr.Value; s.FreqExpr = u.FreqExpr.Value;
                 s.Pairing = u.Pairing.Value; s.DoRamp = u.DoRamp.Value; s.DoBm = u.DoBm.Value;
                 s.DoMod = u.DoMod.Value; s.DoRef = u.DoRef.Value; s.BmTime = u.BmTime.Value;
+                s.DoPulse = u.DoPulse.Value; s.PulseDepths = u.PulseDepths.Value;
                 s.BmLowPass = u.BmLowPass.Value; s.GuessOld = u.GuessOld.Value;
                 s.MeasureDelay = u.MeasureDelay.Value; s.ResetHw = u.ResetHw.Value;
                 s.EthRamp = u.EthRamp.Value; s.Eth = u.Eth.Value; s.EthRef = u.EthRef.Value;
                 s.PV0 = u.PV0.Value; s.Pf = u.Pf.Value; s.PAlpha = u.PAlpha.Value; s.PModTime = u.PModTime.Value;
                 s.PRamp = u.PRamp.Value; s.PInv = u.PInv.Value; s.PVi = u.PVi.Value; s.PHold = u.PHold.Value;
                 s.PRef = u.PRef.Value; s.PBm = u.PBm.Value; s.PBmTime = u.PBmTime.Value; s.PZoom = u.PZoom.Value;
+                s.PPulse = u.PPulse.Value; s.PPulseTime = u.PPulseTime.Value; s.PPulseDepth = u.PPulseDepth.Value;
+                s.PZoomAt = u.PZoomAt.Value;
                 s.Queue = obj.Queue;
                 save(obj.PrefFile,'s');
             catch
@@ -1472,7 +1745,8 @@ classdef KppTrainingApp < handle
         function j = emptyJobs()
             j = struct('V0',{},'Vi',{},'Inversion',{},'RampTime',{},'IsCustom',{},'IsPaired',{}, ...
                 'AlphaExpr',{},'FreqExpr',{},'Alpha',{},'Freq',{},'DoRamp',{},'DoBm',{},'DoMod',{}, ...
-                'DoRef',{},'BmTime',{},'BmLowPass',{},'GuessOld',{},'Status',{},'Progress',{});
+                'DoRef',{},'BmTime',{},'BmLowPass',{},'GuessOld',{},'Status',{},'Progress',{}, ...
+                'DoPulse',{},'PulseDepths',{});
         end
 
         function q = normalizeJobs(q)
@@ -1506,6 +1780,7 @@ classdef KppTrainingApp < handle
                 case "bm",   n = "BM ramp-down";
                 case "mod",  n = "Modulation";
                 case "ref",  n = "Reference";
+                case "pulse", n = "KP2 pulse levels";
                 otherwise,   n = string(key);
             end
         end
@@ -1554,7 +1829,9 @@ classdef KppTrainingApp < handle
         function [y,txt] = predictQuiet(k,ch,p)
             % predictKp exactly as kpControl calls it; returns samples and any printed warnings
             w = [];
-            if p.Hold > 0 || p.IsRef
+            if p.IsPulse
+                txt = evalc('w = k.predictKp(ch,p.V0,p.f,p.alpha,p.beta,p.nCycle,p.RampTime,p.IsBm,1,p.BmTime,p.Hold,p.IsRef,true,p.PulseTime,p.PulseDepth);');
+            elseif p.Hold > 0 || p.IsRef
                 txt = evalc('w = k.predictKp(ch,p.V0,p.f,p.alpha,p.beta,p.nCycle,p.RampTime,p.IsBm,1,p.BmTime,p.Hold,p.IsRef);');
             else
                 txt = evalc('w = k.predictKp(ch,p.V0,p.f,p.alpha,p.beta,p.nCycle,p.RampTime,p.IsBm,1,p.BmTime);');
@@ -1622,6 +1899,84 @@ classdef KppTrainingApp < handle
 
         function s = invName(inv)
             if inv, s = "inverted"; else, s = "non-inverted"; end
+        end
+
+        function tf = isOn(v)
+            % true only for a logical/numeric true (queue entries saved before a field existed hold "")
+            tf = (islogical(v) || isnumeric(v)) && isscalar(v) && v ~= 0;
+        end
+
+        function [T,n] = pulseTable(k)
+            % Trained KP2 pulse levels: newest entry per depth
+            T = cell(0,7); n = 0;
+            D = k.Dataset;
+            if numel(D) < 2 || ~isfield(D,'KpPulseParameter') || ~isfield(D,'KpPulseLevel') ...
+                    || ~iscell(D(2).KpPulseParameter) || isempty(D(2).KpPulseParameter)
+                return
+            end
+            P = D(2).KpPulseParameter; Lv = D(2).KpPulseLevel;
+            m = min(numel(P),numel(Lv));
+            d = nan(1,m);
+            for ii = 1:m
+                if isnumeric(P{ii}) && isscalar(P{ii}), d(ii) = P{ii}; end
+            end
+            [dU,~,ic] = unique(round(d(isfinite(d)),6));
+            idxAll = find(isfinite(d));
+            n = numel(dU);
+            T = cell(n,7);
+            for g = 1:n
+                last = idxAll(find(ic == g,1,'last'));
+                [e,when] = KppTrainingApp.recordOf(D(2),'KpPulseTrainInfo',last);
+                cal = NaN;
+                info = [];
+                if isfield(D,'KpPulseTrainInfo') && iscell(D(2).KpPulseTrainInfo) && numel(D(2).KpPulseTrainInfo) >= last
+                    info = D(2).KpPulseTrainInfo{last};
+                end
+                if isstruct(info) && isfield(info,'CalibrationLevel'), cal = info.CalibrationLevel; end
+                T(g,:) = {dU(g), Lv{last}, cal, KppTrainingApp.requestText(info), last, e, when};
+            end
+        end
+
+        function t = requestText(info)
+            % Which settings need this KP2 depth (TrainInfo.Requests), e.g.
+            % "V0 10, alpha 13.78, Vi 20 inv, +100; V0 10, alpha 13.78, reference, +100"
+            t = 'n/a (trained before this was recorded)';
+            if ~(isstruct(info) && isfield(info,'Requests') && isstruct(info.Requests))
+                return
+            end
+            q = info.Requests;
+            if isempty(q), t = 'depth only'; return, end
+            parts = strings(1,numel(q));
+            for ii = 1:numel(q)
+                if q(ii).IsReference
+                    st = "reference";
+                elseif q(ii).IsInverted
+                    st = sprintf("Vi %.4g inv",q(ii).Vi);
+                else
+                    st = sprintf("Vi %.4g non-inv",q(ii).Vi);
+                end
+                parts(ii) = sprintf("V0 %.4g, alpha %.4g, %s, %+.4g Er",q(ii).V0,q(ii).Alpha,st,q(ii).PulseDepth);
+            end
+            t = char(strjoin(parts,"; "));
+        end
+
+        function s = skewText(v)
+            % PulseSkew [s] -> Settings text [ns]
+            if isempty(v) || ~isfinite(v)
+                s = 'auto';
+            else
+                s = sprintf('%.4g',v*1e9);
+            end
+        end
+
+        function v = skewValue(txt)
+            % Settings text [ns] -> PulseSkew [s]; 'auto' (or anything that is not a number) = NaN
+            t = strtrim(lower(char(string(txt))));
+            t = strtrim(erase(t,'ns'));
+            v = str2double(t) * 1e-9;
+            if ~isfinite(v)
+                v = NaN;
+            end
         end
 
         function out = ifelse(c,a,b)
