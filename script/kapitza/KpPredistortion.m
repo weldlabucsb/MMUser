@@ -57,6 +57,10 @@ classdef KpPredistortion < handle
         IsSaveErrorHistory = false % (NEW) Store the error of every iteration with each trained mod waveform (for gain/convergence analysis). Off: only the best error is stored.
         NPatience = 8 % (NEW) Stop training a channel when its best error hasn't improved for this many iterations (it has hit the noise floor). The best measured waveform is what gets saved.
         IsAlignBeamTiming = true % (NEW) In predictKpMod, shift KP1's modulation so it lines up in time with KP2, using the scope alignment delays recorded when that waveform was trained. Waveforms trained before this was added carry no record and are left unshifted.
+        PulseOffTime = 100e-6 % (NEW) Lattice pulse (predictKp/kpControl with isPulse): length [s] of the programmed lattices-off segment (both channels at VoltageRange(1), the AWG's idle -1 V) that ends the waveform after the pulse
+        IsTrainedPulseLevel = false % (NEW) Lattice pulse: KP2's pulse level from trained data (getKpPulseData, stored in Dataset(2).KpPulse*) instead of the static calibration. Depths between trained ones are interpolated; outside the trained range predictKp stops with an error. KP1 always holds its trained end-of-mod level.
+        PulseTrainWindow = [0.5e-6, 3e-6] % (NEW) getKpPulseData: window [s] after KP2's turn-on edge over which the trained pulse level is matched (default covers the < 3 us pulses)
+        PulseSkew = NaN % (NEW) Lattice pulse: KP1 - KP2 delay of the light [s] used to switch both beams off together at the end of the pulse (positive = KP1 later, so KP1 is switched off earlier). Only the pulse/off segment is adjusted, never the mod. NaN = from the measureDelay alignment delays (the numbers the mod training uses); 0 = no correction; or the value checkKpPulse measures. Applied in whole AWG samples (5 ns at 200 MS/s).
 
     end
 
@@ -1474,12 +1478,17 @@ classdef KpPredistortion < handle
             end
         end
 
-        function controlWfl = predictKp(obj,chIdx,V0,f,alpha,beta,nCycle,rampTime,isBm, isrunningExp, bmTime, holdTime, isReference, isPulseLatt, pulseLattTime, pulseLattDepth)
+        function controlWfl = predictKp(obj,chIdx,V0,f,alpha,beta,nCycle,rampTime,isBm, isrunningExp, bmTime, holdTime, isReference, isPulse, pulseTime, pulseDepth)
             % Build the full experimental waveform for one channel:
             %   ramp -> [hold] -> mod (or static reference) -> [bandmapping ramp-down]
+            %   ramp -> [hold] -> mod (or static reference) -> [lattice pulse -> lattices off]
             % holdTime    (NEW, s, default 0): hold at the ramp's end value before the mod starts.
             % isReference (NEW, default false): replace the modulation by the trained static
             %             reference (each beam at its DC depth) for the same nCycle/f duration.
+            % isPulse     (NEW, default false): after the mod/reference, KP1 stays at its mod-end
+            %             depth and KP2 goes to KP1 + pulseDepth [Er] for pulseTime [s], so the
+            %             effective lattice V_KP2 - V_KP1 = pulseDepth; then both beams are off
+            %             for PulseOffTime. The segments before are not changed. See getKpPulseInfo.
             if nargin<10
                 isrunningExp=0;
             end
@@ -1498,15 +1507,14 @@ classdef KpPredistortion < handle
                 isReference = false;
             end
 
-            if nargin<14 || isempty(isPulseLatt)
-                isPulseLatt=false;
+            if nargin<14 || isempty(isPulse)
+                isPulse = false;
             end
-            if nargin<15 || isempty(pulseLattTime)
-                pulseLattTime=1e-6;
+            if nargin<15 || isempty(pulseTime)
+                pulseTime = 0;
             end
-
-            if nargin<16 || isempty(pulseLattDepth)
-                pulseLattDepth=V0;
+            if nargin<16 || isempty(pulseDepth)
+                pulseDepth = 0;
             end
 
             if isrunningExp
@@ -1516,6 +1524,15 @@ classdef KpPredistortion < handle
             if isReference && isBm
                 error("KpPredistortion:refBm", ...
                     "Bandmapping after the static reference is not supported yet: the trained BM ramp-down starts from the Vi levels, not from the DC levels the reference ends on.")
+            end
+
+            if isPulse && isBm
+                error("KpPredistortion:pulseBm", ...
+                    "Choose either the lattice pulse or the bandmapping ramp-down: both end the waveform.")
+            end
+            if isPulse
+                % checks the inputs (and warns about levels) before the long lookups below
+                pulseInfo = obj.getKpPulseInfo(chIdx,V0,alpha,beta,isReference,nCycle,pulseTime,pulseDepth);
             end
 
             if nCycle > 0
@@ -1575,6 +1592,23 @@ classdef KpPredistortion < handle
                 else
                     controlWfl = wflRamp;
                 end
+            end
+
+            % (NEW) lattice pulse, then all lattices off, appended after the mod/reference
+            if isPulse
+                if chIdx == 1
+                    % KP1 holds its trained end-of-mod level: the trained ramp's end value
+                    % (as "hold before mod" plays it), or the trained reference level
+                    if nCycle > 0 && isReference
+                        xEnd = wflMod.Sample;
+                        pulseInfo.LevelSource = "trained reference";
+                    else
+                        xEnd = wflRamp.Sample;
+                        pulseInfo.LevelSource = "trained ramp end";
+                    end
+                    pulseInfo.Level = xEnd(end);
+                end
+                controlWfl = obj.appendKpPulse(controlWfl,pulseInfo);
             end
 
             % (NEW) one-line warning per segment whose trained waveform is not an exact match
@@ -1713,6 +1747,286 @@ classdef KpPredistortion < handle
             wf.TimeData = tList;
         end
 
+        function info = getKpPulseInfo(obj,chIdx,V0,alpha,beta,isReference,nCycle,pulseTime,pulseDepth)
+            % (NEW) Everything predictKp needs for the lattice pulse on channel chIdx.
+            % At the end of the mod (integer cycles, so back at the start phase) KP1 is at
+            % v1 and KP2 at v2 (getKpEndDepth). During the pulse only KP2 changes:
+            %   KP1: stays at v1
+            %   KP2: v1 + pulseDepth   ->  V_eff = V_KP2 - V_KP1 = pulseDepth
+            % so pulseDepth is the effective lattice in Er with the same sign convention as V0
+            % (> 0: KP2 dominant as usual, < 0: KP1 dominant). E.g. mod ending at KP1 300 /
+            % KP2 310 with pulseDepth = 100: KP2 -> 400, KP1 stays at 300. Then both beams go
+            % fully off (VoltageRange(1) = -1 V, the AWG idle level) for PulseOffTime.
+            % Levels: KP1 holds its trained end-of-mod AWG level (the trained ramp's end value,
+            % or the trained reference level after a reference); predictKp / checkKpPulse fill
+            % it in, so info.Level is NaN here for KP1. KP2's level is trained
+            % (IsTrainedPulseLevel, getKpPulseData) or from the static calibration
+            % (LatticeCalib.mat, with CorrFactor when IsUseCorrection).
+            % Timing: the mod (and everything before it) is never changed. KP2 is the timing
+            % reference; KP1's turn-off is moved by the KP1 - KP2 light delay (getPulseSkew)
+            % so both beams go dark together. Both channels keep the same total length.
+            sr = obj.SamplingRateAwg;
+            if ~(isscalar(pulseTime) && isfinite(pulseTime) && pulseTime > 0)
+                error("KpPredistortion:pulseTime","Pulse time must be a positive number of seconds (got %s).",mat2str(pulseTime));
+            end
+            if ~(isscalar(pulseDepth) && isfinite(pulseDepth))
+                error("KpPredistortion:pulseDepth","Pulse depth must be a finite number of Er (got %s).",mat2str(pulseDepth));
+            end
+            nPulse = round(pulseTime * sr);
+            if nPulse < 2
+                error("KpPredistortion:pulseTooShort","Pulse time %.4g ns is shorter than two AWG samples (%.4g ns).",pulseTime*1e9,2e9/sr);
+            end
+            if abs(nPulse/sr - pulseTime) > 0.01/sr
+                obj.kpWarning("KpPredistortion:pulseRounded","Pulse time %.6g ns rounded to %d AWG samples = %.6g ns.",pulseTime*1e9,nPulse,nPulse/sr*1e9);
+            end
+            nOffBase = round(obj.PulseOffTime * sr);
+            if ~(nOffBase >= 2)
+                error("KpPredistortion:pulseOffTime","PulseOffTime (%.4g us) must be at least two AWG samples: the waveform has to end with the lattices off.",obj.PulseOffTime*1e6);
+            end
+
+            [v1,v2] = obj.getKpEndDepth(V0,alpha,beta,isReference && nCycle > 0);
+            depth2 = v1 + pulseDepth;
+            if depth2 < 0
+                error("KpPredistortion:pulseDepthNegative", ...
+                    "Pulse depth %.4g Er needs KP2 at %.4g Er (KP1 stays at %.4g Er at the end of the mod): KP2 cannot go below 0. The most negative pulse here is %.4g Er.", ...
+                    pulseDepth,depth2,v1,-v1);
+            end
+
+            info = struct();
+            info.ChIdx = chIdx;
+            info.PulseTime = nPulse / sr;            % as played
+            info.NPulse = nPulse;
+            info.EffectiveDepth = pulseDepth;
+            info.EndDepth = [v1, v2];                % [Er] KP1, KP2 at the end of the mod
+            info.PulseDepths = [v1, depth2];         % [Er] KP1, KP2 during the pulse
+            info.Depth = info.PulseDepths(chIdx);    % this beam during the pulse
+            if chIdx == 1
+                info.Level = NaN;                    % trained end-of-mod level, set by the caller
+                info.LevelSource = "trained end of mod";
+            elseif obj.IsTrainedPulseLevel
+                [info.Level,isEx,idx,~,bracket] = obj.findKpPulseLevel(depth2,true);
+                if isEx
+                    info.LevelSource = sprintf("trained (#%d)",idx);
+                else
+                    info.LevelSource = sprintf("trained (interpolated %.4g - %.4g Er)",bracket(1),bracket(2));
+                    % (NEW) one line, like the inexact mod/ramp lookups
+                    obj.kpWarning("KpPredistortion:inexactLookup", ...
+                        "KP2 pulse: no level trained at %.6g Er (V0 %.10g, alpha %.10g, %s, pulse %+.10g Er); interpolated between the trained %.6g and %.6g Er.", ...
+                        depth2,V0,alpha,obj.pulseStartText(isReference && nCycle > 0,V0),pulseDepth,bracket(1),bracket(2));
+                end
+                info.Level = min(max(info.Level,obj.VoltageRange(1)),obj.VoltageRange(2));
+            else
+                info.Level = obj.depthToStaticLevel(chIdx,info.Depth);
+                info.LevelSource = "calibration";
+            end
+            info.OffLevel = obj.VoltageRange(1);
+
+            % Edge timing: KP2 is the reference. KP1's light lags KP2's by skew, so KP1
+            % is switched off nShift samples earlier (later if skew < 0) in AWG time.
+            [skew,info.SkewSource] = obj.getPulseSkew();
+            info.Skew = skew;                         % KP1 - KP2 light delay [s]
+            info.NShift = 0;
+            if chIdx == 1
+                info.NShift = round(skew * sr);
+            end
+            nOn = nPulse - info.NShift;
+            if nOn < 0
+                obj.kpWarning("KpPredistortion:pulseShift","KP1 turn-off can only be moved to the end of the mod: it goes dark %.4g ns after KP2.",-nOn/sr*1e9);
+                nOn = 0;
+            end
+            info.NOn = nOn;                           % samples at Level after the mod
+            info.NOff = nOffBase + nPulse - nOn;      % samples off; NOn + NOff is the same on both channels
+            if info.NOff < 2
+                error("KpPredistortion:pulseOffTime","PulseOffTime is too short for the %.4g ns timing correction.",skew*1e9);
+            end
+        end
+
+        function txt = pulseStartText(obj,isReference,V0)
+            % (NEW) "reference", or "Vi 20 inverted" / "Vi 20 non-inverted" (current settings)
+            if isReference
+                txt = "after the reference";
+            elseif obj.IsInverted
+                txt = sprintf("Vi %.10g inverted",obj.getInitialDepthTarget(V0));
+            else
+                txt = sprintf("Vi %.10g non-inverted",obj.getInitialDepthTarget(V0));
+            end
+        end
+
+        function [v1,v2] = getKpEndDepth(obj,V0,alpha,beta,isReference)
+            % (NEW) Depths [Er] of KP1 and KP2 where the mod (an integer number of cycles,
+            % so back at its start phase) ends, i.e. the ramp's end point; for the static
+            % reference, the DC depths. Same formulas and settings (IsInverted,
+            % InitialDepth) as the training targets; CorrFactor is applied later.
+            if isReference
+                v1 = alpha/2 * V0;
+                v2 = (1 + alpha/2) * V0;
+            else
+                phi = obj.getPhaseTarget(V0,alpha,beta);
+                v1 = alpha/2 * V0 * (1 - beta * sin(phi));
+                v2 = (1 + alpha/2) * V0 + alpha * beta * V0 / 2 * sin(phi);
+            end
+        end
+
+        function [level,source] = getKpEndLevel(obj,chIdx,V0,alpha,beta,rampTime,isReference)
+            % (NEW) Trained AWG level [V] of beam chIdx where the mod ends: the end value of
+            % the trained ramp (= mod start = mod end depth; the same value "hold before mod"
+            % plays), or the trained static reference level after a reference.
+            if isReference
+                yRef = obj.findKpRefData(chIdx,V0,alpha,true);
+                level = obj.refLevel(yRef);
+                source = "trained reference";
+            else
+                wfl = obj.predictKpRamp(chIdx,V0,alpha,beta,1,false,rampTime);
+                x = wfl.Sample;
+                level = x(end);
+                source = "trained ramp end";
+            end
+        end
+
+        function level = depthToStaticLevel(obj,chIdx,depth)
+            % (NEW) AWG level [V] for a constant depth [Er] of beam chIdx from the static
+            % calibration, limited to VoltageRange (with a warning).
+            [level,pd,pdCalib] = obj.staticLevelRaw(chIdx,depth);
+            if isstruct(pdCalib) && isfield(pdCalib,'knots') && ~isempty(pdCalib.knots) && pd > max(pdCalib.knots(:))
+                obj.kpWarning("KpPredistortion:pulseCalib","KP%d: %.4g Er (%.4g V on the PD) is beyond the calibrated range (%.4g V): the AWG level is extrapolated. Check the pulse with checkKpPulse.", ...
+                    chIdx,depth,pd,max(pdCalib.knots(:)));
+            end
+            if level > obj.VoltageRange(2)
+                obj.kpWarning("KpPredistortion:pulseClip","KP%d: %.4g Er needs %.4g V, limited to VoltageRange(2) = %.4g V: the beam will be shallower than asked.", ...
+                    chIdx,depth,level,obj.VoltageRange(2));
+                level = obj.VoltageRange(2);
+            elseif level < obj.VoltageRange(1)
+                level = obj.VoltageRange(1);
+            end
+        end
+
+        function [level,pd,pdCalib] = staticLevelRaw(obj,chIdx,depth)
+            % (NEW) AWG level [V] for constant depth(s) [Er] from the static calibration,
+            % not limited to VoltageRange (vector input allowed). pd = calibrated PD [V].
+            d = depth;
+            if obj.IsUseCorrection
+                d = d * obj.CorrFactor(chIdx);
+            end
+            kdCalib = loadVar("LatticeCalib.mat","KP" + chIdx + "Depth2Pd");
+            pdCalib = loadVar("LatticeCalib.mat","KP" + chIdx + "Pd2Keysight");
+            pd = kdCalib(d);
+            level = slmeval(pd,pdCalib);
+        end
+
+        function [level,isExact,idx,info,bracket] = findKpPulseLevel(obj,depth,isErrorIfMissing)
+            % (NEW) Trained AWG level of KP2 for a constant depth [Er] (option 3, see
+            % IsTrainedPulseLevel / getKpPulseData). Uses the newest entry of each trained
+            % depth. Exact depth: that entry. Between trained depths: calibration level
+            % plus the trained correction (trained - calibration level), interpolated
+            % (pchip) between the neighbouring depths. Outside the trained range: error
+            % (or NaN when isErrorIfMissing = false).
+            if nargin < 3
+                isErrorIfMissing = true;
+            end
+            level = NaN; isExact = false; idx = 0; info = []; bracket = [NaN NaN];
+            D = obj.Dataset;
+            dList = []; uList = []; iList = [];
+            if numel(D) >= 2 && isfield(D,'KpPulseParameter') && isfield(D,'KpPulseLevel') ...
+                    && iscell(D(2).KpPulseParameter) && iscell(D(2).KpPulseLevel)
+                n = min(numel(D(2).KpPulseParameter),numel(D(2).KpPulseLevel));
+                for k = 1:n
+                    dk = D(2).KpPulseParameter{k};
+                    uk = D(2).KpPulseLevel{k};
+                    if isnumeric(dk) && isscalar(dk) && isfinite(dk) && isnumeric(uk) && isscalar(uk) && isfinite(uk)
+                        dList(end+1) = dk; uList(end+1) = uk; iList(end+1) = k; %#ok<AGROW>
+                    end
+                end
+            end
+            if isempty(dList)
+                if isErrorIfMissing
+                    error("KpPredistortion:noPulseLevels", ...
+                        "IsTrainedPulseLevel is on but no KP2 pulse levels are trained. Train them (getKpPulseData / GUI stage 5) or set IsTrainedPulseLevel = false.");
+                end
+                return
+            end
+            % newest entry of each depth (entries are appended in time order)
+            [dU,~,ic] = unique(round(dList,6));
+            uU = zeros(size(dU)); iU = zeros(size(dU));
+            for g = 1:numel(dU)
+                last = find(ic == g,1,'last');
+                uU(g) = uList(last); iU(g) = iList(last);
+            end
+            tol = 1e-6 * max(1,abs(depth));
+            j = find(abs(dU - depth) <= tol,1);
+            if ~isempty(j)
+                level = uU(j); isExact = true; idx = iU(j);
+            elseif numel(dU) >= 2 && depth > dU(1) && depth < dU(end)
+                delta = uU - obj.staticLevelRaw(2,dU);
+                level = obj.staticLevelRaw(2,depth) + interp1(dU,delta,depth,'pchip');
+                [~,j] = min(abs(dU - depth));
+                idx = iU(j);
+                bracket = [dU(find(dU < depth,1,'last')), dU(find(dU > depth,1,'first'))];
+            elseif isErrorIfMissing
+                error("KpPredistortion:pulseLevelRange", ...
+                    "KP2 pulse level for %.4g Er is not trained (trained depths %.4g - %.4g Er). Train it (getKpPulseData / GUI stage 5) or set IsTrainedPulseLevel = false.", ...
+                    depth,dU(1),dU(end));
+            else
+                return
+            end
+            info = obj.getDatasetCell(2,"KpPulseTrainInfo",idx);
+        end
+
+        function [skew,source] = getPulseSkew(obj)
+            % (NEW) KP1 - KP2 delay of the light [s] for lining up the beams' turn-off.
+            if isfinite(obj.PulseSkew)
+                skew = obj.PulseSkew;
+                source = "PulseSkew";
+            else
+                skew = 0;
+                source = "none (no measureDelay result)";
+                try
+                    if iscell(obj.DelayFunc) && numel(obj.DelayFunc) >= 2 && ~isempty(obj.DelayFunc{1}) && ~isempty(obj.DelayFunc{2})
+                        f0 = obj.FrequencyRange(1);   % same frequency the alignment delays use
+                        skew = (obj.DelayFunc{1}(f0) - obj.DelayFunc{2}(f0)) / obj.SamplingRateScope;
+                        source = "measureDelay";
+                    end
+                catch
+                    skew = 0;
+                end
+            end
+            if ~isfinite(skew) || abs(skew) > 500e-9
+                obj.kpWarning("KpPredistortion:pulseSkew","KP1-KP2 pulse timing of %.4g ns (%s) looks unphysical, not applied. Check measureDelay / checkKpPulse.",skew*1e9,source);
+                skew = 0;
+                source = source + " (rejected)";
+            end
+        end
+
+        function controlWfl = appendKpPulse(obj,controlWfl,info)
+            % (NEW) Appends one segment after the existing ones (which are not modified):
+            % NOn samples at Level (KP2: pulse, KP1: its mod-end depth), then NOff samples
+            % at OffLevel.
+            sr = obj.SamplingRateAwg;
+            if ~isfinite(info.Level)
+                error("KpPredistortion:pulseLevel","KP%d: no level for the pulse segment.",info.ChIdx);
+            end
+            origin = controlWfl.WaveformOrigin;
+            x = [repmat(info.Level,info.NOn,1); repmat(info.OffLevel,info.NOff,1)];
+            origin{end+1} = obj.makeSampleWaveform(x);
+            controlWfl = WaveformList("c",waveformOrigin=origin,samplingRate=sr);
+        end
+
+        function kpWarning(~,id,fmt,varargin)
+            % (NEW) One-line warning without the stack trace (pulse code)
+            msg = sprintf(fmt,varargin{:});
+            st = warning('off','backtrace');
+            warning(id,'%s',msg);
+            warning(st);
+        end
+
+        function wf = makeSampleWaveform(obj,x)
+            % (NEW) Segment that plays exactly the samples x (column) at the AWG rate
+            sr = obj.SamplingRateAwg;
+            tList = (0:numel(x)-1)/sr;
+            wf = InterpolatedWaveform(duration = range(tList),samplingRate=sr);
+            wf.SampleData = x(:);
+            wf.TimeData = tList;
+        end
+
         
 
         function [controlWfl,targetWfl,isExact] = predictSineMod(obj,chIdx,V0,f,ModDepth,nCycle,laserPower,isDc,phi)
@@ -1846,8 +2160,22 @@ classdef KpPredistortion < handle
                 targetDepth = obj.getInitialDepthTarget(V0);
                 nCut = 2500;
                 tList = targetWf.StartTime :(1/sr) : targetWf.EndTime;
-                [controlVoltage,isExact] = obj.findKpRampData(chIdx,V0,alpha,beta,obj.IsInverted,targetDepth, rampTime);
+                [controlVoltage,isExact,rampIdx] = obj.findKpRampData(chIdx,V0,alpha,beta,obj.IsInverted,targetDepth, rampTime);
                 controlVoltage = resample(controlVoltage,sr,obj.SamplingRateRampSave);
+                % (FIX) The closest stored ramp can be shorter than the one requested (e.g. a
+                % 10 ms ramp when a 50 ms one is asked for, or a ramp recorded with too short a
+                % scope window). It can't be used: in training start from the calibration
+                % guess instead; in the experiment, say clearly what is missing.
+                if numel(controlVoltage) < numel(tList)
+                    if obj.IsTraining
+                        [controlWfl,targetWfl] = obj.predictKpRamp(chIdx,V0,alpha,beta,laserPower,true,rampTime,isRampup);
+                        isExact = false;
+                        return
+                    end
+                    error("KpPredistortion:rampTooShort", ...
+                        "KP%d: stored ramp #%d is %.4g ms long but a %.4g ms ramp was requested. Train this ramp time first (or retrain it with IsGuessUsingOldData = false).", ...
+                        chIdx, rampIdx, numel(controlVoltage)/sr*1e3, rampTime*1e3);
+                end
                 controlVoltage(1:nCut) = repmat(mean(controlVoltage(nCut+1:nCut*2)),1,nCut);
                 controlVoltage(end-nCut+1:end) = repmat(mean(controlVoltage(end-nCut*2+1:end-nCut)),1,nCut);
                 controlVoltage = controlVoltage(1:numel(tList));
@@ -2498,11 +2826,15 @@ classdef KpPredistortion < handle
                 rampTime=obj.RampTime;
             end
             % obj.Scope.Duration = obj.RampTime;
-            if rampTime >= 200e-3
-                obj.Scope.Duration = 500e-3;
-            else
-                obj.Scope.Duration = 20e-3;
-            end
+            % (FIX) The record must cover the whole ramp plus the delay. Ramps up to ~19 ms
+            % (incl. the BM ramp-downs) keep the 20 ms window and 200-499 ms ramps the 500 ms
+            % window, as before; the ramps in between (50 ms -> 100 ms, 100 ms -> 200 ms) used
+            % to get 20 ms and were cut off. NSample stays 2e6, so the scope sample rate drops
+            % for long ramps (still >= 4 MS/s up to 499 ms, far above the ramp's bandwidth).
+            need = rampTime + 1e-3;
+            k = floor(log10(need));
+            steps = [1 2 5 10];
+            obj.Scope.Duration = max(20e-3, steps(find(steps*10^k >= need*(1 - 1e-9), 1)) * 10^k);
             obj.Scope.NSample = 2e6;
             obj.Scope.set
        
@@ -3649,6 +3981,551 @@ classdef KpPredistortion < handle
             fprintf("KP1-KP2 timing of the predicted mod waveforms @ %.3g MHz: %.1f ns\n", f/1e6, dt*1e9);
         end
 
+        function r = checkKpPulse(obj,V0,alpha,beta,rampTime,pulseTime,pulseDepth,isApply)
+            % (NEW) Hardware check of the lattice pulse with the levels predictKp uses: the
+            % mod is replaced by a 10 us hold at the trained end-of-mod levels (trained ramp
+            % end values, as "hold before mod"), then
+            %   KP2 -> pulse level (trained or calibration, see IsTrainedPulseLevel) while KP1
+            %   holds, then both off (KP1's turn-off moved by the current PulseSkew)
+            % Measures on the scope:
+            %   r.Er          [KP1 hold, KP2 before, KP2 pulse] estimated from the PD [Er]
+            %   r.EffDepth    measured V_KP2 - V_KP1 during the pulse [Er] (requested: pulseDepth)
+            %   r.Ratio       measured / calibration PD for the same three levels
+            %   r.OnSkew      KP1 - KP2 turn-on timing (both switched on in the same AWG
+            %                 sample): the raw light delay between the beams [s]
+            %   r.Residual    KP1 - KP2 turn-off timing left with the current correction [s]
+            %                 (5 ns AWG steps, so |residual| <= 2.5 ns is ideal)
+            %   r.Skew        suggested PulseSkew = applied + residual [s]
+            %   r.PulseWidth  KP2 pulse between its half-way points [s]
+            % PD levels are compared with the calibration in absolute volts, as in training;
+            % Er estimates assume the (linear) calibration around each level.
+            % Uses IsInverted and InitialDepth as set on the object (as kpControl does).
+            % isApply = true sets obj.PulseSkew = r.Skew (saved with the object by saveObj).
+            % Run setHardware (and measureDelay) first, as for training.
+            if nargin < 8
+                isApply = false;
+            end
+            obj.IsTraining = false; % lookups at the AWG rate, as in the experiment
+            sr = obj.SamplingRateAwg;
+            tPre = 5e-6; tHold = 10e-6; tPost = 20e-6;
+            nPre = round(tPre*sr); nHold = round(tHold*sr); nPost = round(tPost*sr);
+            info = cell(1,obj.NChannel);
+            wfl = cell(1,obj.NChannel);
+            preLevel = zeros(1,obj.NChannel);
+            for chIdx = 1:obj.NChannel
+                info{chIdx} = obj.getKpPulseInfo(chIdx,V0,alpha,beta,false,1,pulseTime,pulseDepth);
+                [preLevel(chIdx),src] = obj.getKpEndLevel(chIdx,V0,alpha,beta,rampTime,false);
+                if chIdx == 1
+                    info{1}.Level = preLevel(1);
+                    info{1}.LevelSource = src;
+                end
+                q = info{chIdx};
+                x = [repmat(q.OffLevel,nPre,1); repmat(preLevel(chIdx),nHold,1); ...
+                    repmat(q.Level,q.NOn,1); repmat(q.OffLevel,nPost + q.NPulse - q.NOn,1)];
+                wfl{chIdx} = WaveformList("pulse",waveformOrigin={obj.makeSampleWaveform(x)},samplingRate=sr);
+            end
+            q = info{end};
+            % (FIX) the shift actually played is a whole number of AWG samples (e.g. 18 ns ->
+            % 4 samples = 20 ns), so the suggestion must build on that, not on the nominal skew
+            applied = info{1}.NShift / sr;
+            delayMax = 5e-6;
+            if ~isempty(obj.DelayTimeEstimated)
+                delayMax = max([obj.DelayTimeEstimated(:); delayMax]);
+            end
+            need = tPre + tHold + q.PulseTime + tPost + delayMax + 5e-6;
+            obj.resetScopeState();
+            obj.setScopeWindow(need);
+            pause(1);
+            obj.setScopeWindow(need);
+            % (FIX) the first shot after the instruments are (re)set can come back empty:
+            % repeat (up to 3 shots) until both beams are seen
+            expAmp = [obj.calibPdAbs(1,q.EndDepth(1)) - obj.calibPdAbs(1,0), ...
+                obj.calibPdAbs(2,q.EndDepth(2)) - obj.calibPdAbs(2,0)];
+            for attempt = 1:3
+                obj.sendAndRead(wfl)
+                if obj.pulseSeen([1 2],tPre,expAmp)
+                    break
+                end
+                pause(0.5)
+            end
+
+            scopeSr = obj.Scope.SamplingRate;
+            X = double(obj.Scope.Sample);
+            t = (0:size(X,2)-1) / scopeSr;
+            us = round(1e-6 * scopeSr);                % scope samples per us
+            nBase = round(0.8 * tPre * scopeSr);      % before any light can arrive
+            depths = [q.EndDepth(1), q.EndDepth(2), q.PulseDepths(2)];   % KP1 hold, KP2 before, KP2 pulse
+            chOf = [1 2 2];
+            meas = nan(1,3);
+            r = struct('Er',nan(1,3),'EffDepth',NaN,'Ratio',nan(1,3),'OnSkew',NaN,'Residual',NaN,'Skew',NaN, ...
+                'Applied',applied,'SkewNominal',q.Skew,'NShift',info{1}.NShift,'SkewSource',q.SkewSource,'TurnOn',nan(1,2),'TurnOff',nan(1,2), ...
+                'PulseStart',NaN,'PulseWidth',NaN,'Levels',[preLevel(1), preLevel(2), q.Level], ...
+                'LevelSource',[info{1}.LevelSource, q.LevelSource],'Depths',depths);
+            vPlot = nan(obj.NChannel,size(X,2));
+            for chIdx = 1:obj.NChannel
+                v = movmean(X(chIdx,:),5);            % 5 ns smoothing, well inside the PD bandwidth
+                base = median(v(1:nBase));
+                vPlot(chIdx,:) = v;
+                expHold = obj.calibPdAbs(chIdx,q.EndDepth(chIdx));
+                iOn = find(v > base + 0.5*(expHold - base), 1, 'first');
+                if isempty(iOn) || expHold <= base
+                    obj.kpWarning("KpPredistortion:pulseNotSeen","KP%d: beam not seen on the scope.",chIdx);
+                    continue
+                end
+                w = (iOn + us) : min(numel(v), iOn + round((tHold - 1e-6)*scopeSr));
+                holdLvl = median(X(chIdx,w));
+                meas(chIdx) = holdLvl;                 % KP1 hold / KP2 before
+                r.TurnOn(chIdx) = obj.crossTime(t,v,base + 0.5*(holdLvl - base),iOn - us,iOn + us,"up");
+                iPulse = iOn + round(tHold*scopeSr);  % where the pulse starts (approximately)
+                nP = round(q.PulseTime*scopeSr);
+                lvlBefore = holdLvl;
+                if chIdx == 2
+                    wp = (iPulse + round(0.3*nP)) : (iPulse + max(round(0.7*nP), round(0.3*nP)));
+                    pulseLvl = median(X(2,wp));
+                    meas(3) = pulseLvl;
+                    dirn = "up";
+                    if pulseLvl < holdLvl, dirn = "down"; end
+                    r.PulseStart = obj.crossTime(t,v,(holdLvl + pulseLvl)/2,iPulse - us,iPulse + nP,dirn);
+                    lvlBefore = pulseLvl;
+                end
+                r.TurnOff(chIdx) = obj.crossTime(t,v,base + 0.5*(lvlBefore - base),iPulse - us,numel(v),"lastdown");
+            end
+            for m = 1:3
+                tgt = obj.calibPdAbs(chOf(m),depths(m));
+                pd0 = obj.calibPdAbs(chOf(m),0);
+                r.Ratio(m) = meas(m) / tgt;
+                r.Er(m) = depths(m) * (meas(m) - pd0) / (tgt - pd0);
+            end
+            r.EffDepth = r.Er(3) - r.Er(1);
+            r.OnSkew = r.TurnOn(1) - r.TurnOn(2);
+            r.Residual = r.TurnOff(1) - r.TurnOff(2);
+            r.Skew = applied + r.Residual;
+            r.PulseWidth = r.TurnOff(2) - r.PulseStart;
+
+            t0 = r.PulseStart;
+            if ~isfinite(t0), t0 = r.TurnOff(2) - q.PulseTime; end
+            if ~isfinite(t0), t0 = 0; end
+            % Two y axes: KP1 left, KP2 right. KP1's PD gives about half of KP2's volts per Er,
+            % so the left axis spans 0.5x the right one and both beams look alike in size.
+            % Dotted horizontal lines: calibration targets; dashed vertical lines: each
+            % beam's 50% turn-off time.
+            figure(9620); clf
+            ax = gca;
+            cols = [0.10 0.35 0.75; 0.85 0.33 0.10];
+            tl = (t - t0)*1e6;
+            xl = [-2, q.PulseTime*1e6 + 2];
+            h = gobjects(1,2);
+            for chIdx = 1:obj.NChannel
+                if chIdx == 1, yyaxis(ax,'left'); else, yyaxis(ax,'right'); end
+                hold(ax,'on')
+                h(chIdx) = plot(ax,tl,vPlot(chIdx,:),'-','Color',cols(chIdx,:),'DisplayName',"KP" + chIdx);
+                for m = find(chOf == chIdx)
+                    yline(ax,obj.calibPdAbs(chIdx,depths(m)),':','Color',cols(chIdx,:),'HandleVisibility','off');
+                end
+                if isfinite(r.TurnOff(chIdx))
+                    xline(ax,(r.TurnOff(chIdx) - t0)*1e6,'--','Color',cols(chIdx,:),'HandleVisibility','off');
+                end
+                ylabel(ax,"KP" + chIdx + " PD [V]",'Interpreter','none');
+                ax.YAxis(chIdx).Color = cols(chIdx,:);
+            end
+            inView = tl >= xl(1) & tl <= xl(2);
+            top2 = max([vPlot(2,inView), obj.calibPdAbs(2,depths(3)), obj.calibPdAbs(2,depths(2))]);
+            if isfinite(top2) && top2 > 0
+                lim2 = [-0.1*top2, 1.15*top2];
+                yyaxis(ax,'right'); ylim(ax,lim2);
+                yyaxis(ax,'left');  ylim(ax,0.5*lim2);
+            end
+            % plain text labels (Interpreter none: works whatever the default interpreter is)
+            xlabel(ax,"t - KP2 pulse start [us]  (dotted: calibration targets, dashed: 50% turn-off)",'Interpreter','none');
+            legend(ax,h(isgraphics(h)),'Interpreter','none','Location','northeast'); grid(ax,'on')
+            title(ax,{sprintf("Pulse check: %.4g ns pulse, effective depth %+.4g Er (V_KP2 - V_KP1)",q.PulseTime*1e9,pulseDepth), ...
+                sprintf("KP1 holds %.4g Er;  KP2 %.4g Er (end of mod) -> %.4g Er (pulse)",depths(1),depths(2),depths(3))}, ...
+                'Interpreter','none');
+            xlim(ax,xl); hold(ax,'off')
+
+            fprintf("Pulse check, %.4g ns at %+.4g Er effective (KP1 %s, KP2 pulse %s):\n", ...
+                q.PulseTime*1e9,pulseDepth,info{1}.LevelSource,q.LevelSource);
+            fprintf("  KP1 hold:    %.4g Er asked, ~%.4g Er measured (PD/calibration %.4f)\n",depths(1),r.Er(1),r.Ratio(1));
+            fprintf("  KP2 before:  %.4g Er asked, ~%.4g Er measured (PD/calibration %.4f)\n",depths(2),r.Er(2),r.Ratio(2));
+            fprintf("  KP2 pulse:   %.4g Er asked, ~%.4g Er measured (PD/calibration %.4f)\n",depths(3),r.Er(3),r.Ratio(3));
+            fprintf("  Effective during the pulse: ~%+.4g Er (asked %+.4g Er)\n",r.EffDepth,pulseDepth);
+            fprintf("  KP2 pulse width (half-way points) %.1f ns\n",r.PulseWidth*1e9);
+            fprintf("  KP1-KP2 turn-on (no correction) %.1f ns; turn-off %.1f ns with %.1f ns applied (%s)\n", ...
+                r.OnSkew*1e9, r.Residual*1e9, applied*1e9, q.SkewSource);
+            fprintf("  Suggested PulseSkew = %.1f ns\n", r.Skew*1e9);
+            if q.PulseTime < 0.6e-6
+                fprintf("  Note: short pulse - the KP2 level is read from its middle and may not have settled.\n");
+            end
+            if isApply
+                if isfinite(r.Skew)
+                    obj.PulseSkew = r.Skew;
+                    fprintf("  PulseSkew set to %.1f ns (saveObj to use it in kpControl).\n", r.Skew*1e9);
+                else
+                    obj.kpWarning("KpPredistortion:pulseSkewNaN","Turn-off edges not found on both channels: PulseSkew not changed.");
+                end
+            end
+        end
+
+        function pd = calibPdAbs(obj,chIdx,depth)
+            % (NEW) Calibrated PD voltage [V] for a depth [Er] of beam chIdx (absolute, the
+            % training targets' convention)
+            d = depth;
+            if obj.IsUseCorrection
+                d = d * obj.CorrFactor(chIdx);
+            end
+            kdCalib = loadVar("LatticeCalib.mat","KP" + chIdx + "Depth2Pd");
+            pd = kdCalib(d);
+        end
+
+        function getKpPulseData(obj,V0,pulseDepths)
+            % (NEW) Option 3: ILC training of KP2's DC pulse levels. For every V0 and alpha
+            % of the usual grid (IsOverride / AlphaListOverride as getKpRefData) and every
+            % effective pulse depth A in pulseDepths [Er], KP2 must reach v1 + A, where v1
+            % is KP1's depth at the end of the mod (current IsInverted / InitialDepth) or of
+            % the static reference. Those KP2 depths are trained (trainKpPulseLevels), stored
+            % in Dataset(2).KpPulse*, and used by predictKp when IsTrainedPulseLevel is on.
+            % Run once per inversion setting used. Saves the object at the end.
+            [depths,requests] = obj.getKpPulseDepths(V0,pulseDepths);
+            obj.trainKpPulseLevels(depths,requests);
+        end
+
+        function [depths,requests] = getKpPulseDepths(obj,V0,pulseDepths)
+            % (NEW) KP2 depths [Er] needed for the pulses (see getKpPulseData), sorted and
+            % unique, and for each one the settings that need it (requests{k}: struct array
+            % with V0, Alpha, Beta, Vi, IsInverted, IsReference, PulseDepth; Vi and IsInverted
+            % are NaN for the reference, whose end depth does not depend on them).
+            allD = zeros(1,0);
+            allR = obj.makePulseRequest([],[],[],[],[],[],[]);
+            for vv = 1:numel(V0)
+                V0Target = obj.getInitialDepthTarget(V0(vv));
+                if obj.IsOverride
+                    alphaList = obj.AlphaListOverride;
+                else
+                    alphaList = linspace(2*V0Target/V0(vv)/obj.Beta,obj.AlphaMaximum,obj.NGrid);
+                end
+                for aa = 1:numel(alphaList)
+                    v1Mod = obj.getKpEndDepth(V0(vv),alphaList(aa),obj.Beta,false);
+                    v1Ref = obj.getKpEndDepth(V0(vv),alphaList(aa),obj.Beta,true);
+                    for A = pulseDepths(:).'
+                        allD(end+1) = v1Mod + A; %#ok<AGROW>
+                        allR(end+1) = obj.makePulseRequest(V0(vv),alphaList(aa),obj.Beta,V0Target,double(obj.IsInverted),false,A); %#ok<AGROW>
+                        allD(end+1) = v1Ref + A; %#ok<AGROW>
+                        allR(end+1) = obj.makePulseRequest(V0(vv),alphaList(aa),obj.Beta,NaN,NaN,true,A); %#ok<AGROW>
+                    end
+                end
+            end
+            isNeg = allD < 0;
+            if any(isNeg)
+                obj.kpWarning("KpPredistortion:pulseDepthNegative","%d KP2 depths below 0 Er skipped (pulse depth more negative than KP1's depth).",nnz(isNeg));
+                allD = allD(~isNeg); allR = allR(~isNeg);
+            end
+            [depths,~,ic] = unique(round(allD,6));
+            requests = cell(1,numel(depths));
+            for k = 1:numel(depths)
+                requests{k} = allR(ic == k);
+            end
+        end
+
+        function r = makePulseRequest(~,V0,alpha,beta,Vi,isInverted,isReference,pulseDepth)
+            % (NEW) One record of the settings that need a trained KP2 pulse depth
+            % (empty struct array when called with empty inputs)
+            if isempty(V0)
+                r = struct('V0',{},'Alpha',{},'Beta',{},'Vi',{},'IsInverted',{},'IsReference',{},'PulseDepth',{});
+                return
+            end
+            r = struct('V0',V0,'Alpha',alpha,'Beta',beta,'Vi',Vi,'IsInverted',isInverted, ...
+                'IsReference',logical(isReference),'PulseDepth',pulseDepth);
+        end
+
+        function r = mergePulseRequests(obj,a,b)
+            % (NEW) Union of two request lists (same settings listed once)
+            if ~isstruct(a) || isempty(a), a = obj.makePulseRequest([],[],[],[],[],[],[]); end
+            if ~isstruct(b) || isempty(b), b = obj.makePulseRequest([],[],[],[],[],[],[]); end
+            r = [a(:); b(:)].';
+            if isempty(r), return, end
+            key = arrayfun(@(x) sprintf('%.6g|%.6g|%.6g|%.6g|%.6g|%d|%.6g',x.V0,x.Alpha,x.Beta,x.Vi, ...
+                x.IsInverted,x.IsReference,x.PulseDepth),r,'UniformOutput',false);
+            [~,ia] = unique(key,'stable');
+            r = r(ia);
+        end
+
+        function trainKpPulseLevels(obj,depths,requests)
+            % (NEW) ILC of KP2's constant level for each depth [Er] in depths. Each shot: KP1
+            % off, KP2 off -> level u for PulseTrainWindow(2) + 2 us -> off. The PD level
+            % averaged over PulseTrainWindow after KP2's turn-on edge is compared with the
+            % calibration target (absolute PD volts, as all training targets) and u is
+            % updated with the local slope of the calibration (Newton step, gain 0.8).
+            % Stops at |error| < ErrorThreshold (relative), after NPatience shots without a
+            % new best, or after 20 shots; the best level is stored. Starts from the stored
+            % level when IsGuessUsingOldData, otherwise from the calibration.
+            if nargin < 3
+                requests = cell(1,numel(depths));   % trained by depth only: no record of who needs it
+            end
+            disp('ILC: training KP2 pulse levels...')
+            tStart = tic;
+            sr = obj.SamplingRateAwg;
+            win = obj.PulseTrainWindow;
+            tPre = 5e-6; tPlat = win(2) + 2e-6; tPost = 10e-6;
+            nPre = round(tPre*sr); nPlat = round(tPlat*sr); nPost = round(tPost*sr);
+            off = obj.VoltageRange(1);
+            x1 = repmat(off,nPre + nPlat + nPost,1);
+            wfl1 = WaveformList("pulseKP1",waveformOrigin={obj.makeSampleWaveform(x1)},samplingRate=sr);
+            delayMax = 5e-6;
+            if ~isempty(obj.DelayTimeEstimated)
+                delayMax = max([obj.DelayTimeEstimated(:); delayMax]);
+            end
+            need = tPre + tPlat + tPost + delayMax + 5e-6;
+            obj.resetScopeState();
+            obj.setScopeWindow(need);
+            pause(1);
+            obj.setScopeWindow(need);
+            nIter = 20;
+            gain = 0.8;
+            eth = obj.ErrorThreshold;
+            for dd = 1:numel(depths)
+                D = depths(dd);
+                target = obj.calibPdAbs(2,D);
+                uCal = obj.staticLevelRaw(2,D);
+                [uOld,isEx,idxOld] = obj.findKpPulseLevel(D,false);
+                if obj.IsGuessUsingOldData && isEx
+                    u = uOld;
+                else
+                    u = uCal;
+                end
+                u = min(max(u,obj.VoltageRange(1)),obj.VoltageRange(2));
+                errHist = zeros(1,0);
+                best = Inf; uBest = u; pdBest = NaN; kBest = 0;
+                for kk = 1:nIter
+                    x2 = [repmat(off,nPre,1); repmat(u,nPlat,1); repmat(off,nPost,1)];
+                    wfl2 = WaveformList("pulseKP2",waveformOrigin={obj.makeSampleWaveform(x2)},samplingRate=sr);
+                    for attempt = 1:3   % (FIX) first shot after a reset can come back empty
+                        obj.sendAndRead({wfl1,wfl2})
+                        if obj.pulseSeen(2,tPre,target - obj.calibPdAbs(2,0))
+                            break
+                        end
+                        pause(0.5)
+                    end
+                    [pd,trace,tTrace,iWin] = obj.measurePulsePlateau(2,tPre,win);
+                    err = (pd - target) / target;
+                    errHist(end+1) = abs(err); %#ok<AGROW>
+                    if abs(err) < best
+                        best = abs(err); uBest = u; pdBest = pd; kBest = kk;
+                    end
+                    if obj.isPlotIteration(kk)
+                        obj.selectFigure(9630);
+                        subplot(2,1,1);
+                        plot(tTrace*1e6,trace,'r'); hold on
+                        yline(target,'k--');
+                        if ~isempty(iWin), xline(tTrace(iWin([1 end]))*1e6,'k:'); end
+                        hold off
+                        title(sprintf("KP2 pulse level %.4g Er, iteration %d: u = %.5g V",D,kk,u),'Interpreter','none');
+                        xlabel("Time (us)",'Interpreter','none'); ylabel("PD (V)",'Interpreter','none');
+                        subplot(2,1,2);
+                        semilogy(1:kk,errHist,'-o'); grid on
+                        xlabel("Iteration",'Interpreter','none'); ylabel("|relative error|",'Interpreter','none');
+                        drawnow
+                    end
+                    if ~isfinite(pd) || abs(err) < eth || kk - kBest >= obj.NPatience
+                        break
+                    end
+                    h = 1e-3;
+                    slope = (slmeval(pd + h,loadVar("LatticeCalib.mat","KP2Pd2Keysight")) - ...
+                        slmeval(pd - h,loadVar("LatticeCalib.mat","KP2Pd2Keysight"))) / (2*h);
+                    uNew = u + gain * (target - pd) * slope;
+                    if uNew >= obj.VoltageRange(2) && u >= obj.VoltageRange(2)
+                        obj.kpWarning("KpPredistortion:pulseLevelMax","KP2 %.4g Er: not reached at VoltageRange(2) = %.4g V (%.2f%% short).", ...
+                            D,obj.VoltageRange(2),-err*100);
+                        break
+                    end
+                    u = min(max(uNew,obj.VoltageRange(1)),obj.VoltageRange(2));
+                end
+
+                if ~isfinite(pdBest)
+                    obj.kpWarning("KpPredistortion:pulseNotSeen","KP2 %.4g Er: pulse not seen on the scope, nothing stored for this depth.",D);
+                    s = struct('Stage',"pulse",'V0',NaN,'Alpha',NaN,'F',NaN,'Depth',D,'Error',[NaN NaN]);
+                    if obj.afterTrainingPoint(s)
+                        break
+                    end
+                    continue
+                end
+                % store (an exact depth is overwritten, otherwise appended)
+                if isEx
+                    runIdx = idxOld;
+                elseif isfield(obj.Dataset,'KpPulseParameter') && iscell(obj.Dataset(2).KpPulseParameter)
+                    runIdx = numel(obj.Dataset(2).KpPulseParameter) + 1;
+                else
+                    runIdx = 1;
+                end
+                obj.setDatasetCell(2,"KpPulseParameter",runIdx,D);
+                obj.setDatasetCell(2,"KpPulseLevel",runIdx,uBest);
+                info = obj.makeTrainInfo(best);
+                info.BestIteration = kBest;
+                info.NIterations = numel(errHist);
+                info.MeasuredPd = pdBest;
+                info.TargetPd = target;
+                info.CalibrationLevel = uCal;
+                info.Window = win;
+                % (NEW) the settings (V0, alpha, start, pulse depth) that need this KP2 depth;
+                % kept from earlier trainings of the same depth
+                oldInfo = obj.getDatasetCell(2,"KpPulseTrainInfo",runIdx);
+                oldReq = [];
+                if isEx && isstruct(oldInfo) && isfield(oldInfo,'Requests')
+                    oldReq = oldInfo.Requests;
+                end
+                info.Requests = obj.mergePulseRequests(oldReq,requests{dd});
+                if obj.IsSaveErrorHistory
+                    info.ErrorHistory = errHist;
+                end
+                obj.setDatasetCell(2,"KpPulseTrainInfo",runIdx,info);
+                fprintf("KP2 pulse level %.4g Er: %.5g V (calibration %.5g V), error %.3g (iteration %d of %d)\n", ...
+                    D,uBest,uCal,best,kBest,numel(errHist));
+
+                s = struct('Stage',"pulse",'V0',NaN,'Alpha',NaN,'F',NaN,'Depth',D,'Error',[NaN best]);
+                if obj.afterTrainingPoint(s)
+                    break
+                end
+            end
+            obj.saveObj
+            obj.setHardware
+            fprintf("KP2 pulse levels done (%.1f min).\n",toc(tStart)/60);
+        end
+
+        function [pd,trace,tTrace,iWin] = measurePulsePlateau(obj,chIdx,tPre,win)
+            % (NEW) Mean PD level [V] of channel chIdx over win [s] after its turn-on edge
+            % (50% between dark and the trace maximum) in the last scope shot.
+            scopeSr = obj.Scope.SamplingRate;
+            trace = double(obj.Scope.Sample(chIdx,:));
+            tTrace = (0:numel(trace)-1) / scopeSr;
+            v = movmean(trace,5);
+            base = median(v(1:round(0.8*tPre*scopeSr)));
+            iOn = find(v > base + 0.5*(max(v) - base),1,'first');
+            pd = NaN; iWin = [];
+            if isempty(iOn)
+                return
+            end
+            iWin = (iOn + round(win(1)*scopeSr)) : min(numel(trace), iOn + round(win(2)*scopeSr));
+            if numel(iWin) < 10
+                iWin = [];
+                return
+            end
+            pd = mean(trace(iWin));
+        end
+
+        function tf = pulseSeen(obj,chList,tPre,expAmp)
+            % (NEW) true if every channel in chList rose by at least 30% of its expected
+            % PD amplitude expAmp [V] (one per channel in chList) in the last scope shot
+            tf = true;
+            scopeSr = obj.Scope.SamplingRate;
+            nBase = round(0.8 * tPre * scopeSr);
+            for m = 1:numel(chList)
+                v = movmean(double(obj.Scope.Sample(chList(m),:)),5);
+                if numel(v) <= nBase || ~(max(v) - median(v(1:nBase)) > 0.3 * expAmp(m))
+                    tf = false;
+                    return
+                end
+            end
+        end
+
+        function ClearKpPulseDataset(obj)
+            % (NEW) Remove all trained KP2 pulse levels and save
+            for f = ["KpPulseParameter","KpPulseLevel","KpPulseTrainInfo"]
+                if isfield(obj.Dataset,f)
+                    for chIdx = 1:numel(obj.Dataset)
+                        obj.Dataset(chIdx).(f) = {};
+                    end
+                end
+            end
+            obj.saveObj
+        end
+
+
+        function tc = crossTime(~,t,v,thr,i0,i1,mode)
+            % (NEW) Time where v crosses thr between samples i0 and i1, linearly
+            % interpolated. mode: "up" / "down" = first crossing that way, "lastdown" = last
+            % downward crossing. NaN if there is none.
+            tc = NaN;
+            i0 = max(1,round(i0));
+            i1 = min(numel(v),round(i1));
+            if i1 - i0 < 1
+                return
+            end
+            a = v(i0:i1) > thr;
+            switch mode
+                case "up"
+                    k = find(~a(1:end-1) & a(2:end),1,'first');
+                case "down"
+                    k = find(a(1:end-1) & ~a(2:end),1,'first');
+                otherwise
+                    k = find(a(1:end-1) & ~a(2:end),1,'last');
+            end
+            if isempty(k)
+                return
+            end
+            j = i0 + k - 1;                            % crossing between j and j+1
+            tc = t(j) + (thr - v(j)) / (v(j+1) - v(j)) * (t(j+1) - t(j));
+        end
+
+        function resetScopeState(obj)
+            % (NEW) Put the instruments in the state the training always starts from
+            % (setHardware twice, as the GUI does before every stage and when connecting)
+            % before changing the scope record. The scope driver's set.Duration can fail
+            % ("Value must be integer") when it starts from the state a previous shot left.
+            obj.setHardware;
+            obj.setHardware;
+            pause(0.5);
+        end
+
+        function setScopeWindow(obj,need)
+            % (NEW) Shortest scope record >= need [s] among 100 us, 1 ms, 10 ms at
+            % SamplingRateScope, i.e. 1e5 / 1e6 / 1e7 points at 1 GS/s.
+            % (FIX) Decade records only: these are the settings the training already uses
+            % (setScopeSine: 100 us / 1e5 points, setHardware: 1 ms / 1e6 points). The 1-2-5
+            % steps gave e.g. 50 us / 5e4 points, which the scope driver rejected
+            % ("Error setting property 'NSample' ... Value must be an integer").
+            durList = [1e-4, 1e-3, 1e-2];
+            i = find(durList >= need, 1);
+            if isempty(i)
+                error("KpPredistortion:scopeWindow","Scope record of %.4g ms needed; at most 10 ms is supported here.",need*1e3);
+            end
+            dur = durList(i);
+            obj.Scope.Duration = dur;
+            obj.Scope.NSample = round(obj.SamplingRateScope * dur);
+            obj.Scope.set
+            obj.Scope.startFromEdge
+        end
+
+        function disconnectHardware(obj)
+            % (NEW) Close the connections to the scope and both AWGs and drop the handles,
+            % so another program (or the experiment's own drivers) can open the instruments
+            % ("multiple VISA connection instances" errors otherwise). setHardware reconnects.
+            names = ["Scope","PulseAwg","MainAwg"];
+            for name = names
+                dev = obj.(name);
+                if isempty(dev)
+                    continue
+                end
+                try
+                    if ismethod(dev,'disconnect')
+                        dev.disconnect;
+                    elseif ismethod(dev,'close')
+                        dev.close;
+                    end
+                catch ME
+                    st = warning('off','backtrace');
+                    warning("KpPredistortion:disconnect","%s: %s",name,ME.message);
+                    warning(st);
+                end
+                try
+                    if isa(dev,'handle') && isvalid(dev)
+                        delete(dev);            % releases the driver's VISA object
+                    end
+                catch
+                end
+                obj.(name) = [];
+            end
+            disp("Hardware disconnected (setHardware reconnects).")
+        end
+
         function g = responseAtFrequency(~,controlV,scopeMl,t,f,nEdge)
             % (NEW) |fundamental of the measured trace| / |fundamental of the control| at f,
             % least-squares over the error window: the loop gain per unit P for this point
@@ -3840,29 +4717,6 @@ classdef KpPredistortion < handle
             warning('KpPredistortion:inexactLookup','KP%d %s: no exact trained match, using #%d (%s): %s',...
                 chIdx,label,idx,when,diffs);
             warning(st);
-        end
-
-        function controlWfl = predictKpPulse(obj,chIdx,V0,f,alpha, pulseTime, pulseDepth)
-            % (NEW) Static reference segment: constant control at the trained DC level
-            % (from getKpRefData), with exactly as many samples as predictKpMod would
-            % give for the same f and nCycle, so reference and mod runs last equally long.
-            % (New) Static ref segment to 
-            nCycle =0;
-            sr = obj.SamplingRateAwg;
-            yRef = obj.findKpRefData(chIdx,V0,alpha,true);
-            level = obj.refLevel(yRef);
-            T = 1/f;
-            Tpulse=pulseTime+100e-6;
-            nIgnoredCycle = 1; % same bookkeeping as predictKpMod
-            nNew = numel(0:1/sr:(nCycle+2*nIgnoredCycle)/f-1/sr);
-            nRef = nNew - 2*round(T*sr)*nIgnoredCycle;
-            nRefPulse = Tpulse*sr;
-            tList = (0:nRefPulse-1)/sr;
-            tList = (0:nRef-1)/sr;
-            controlWf = InterpolatedWaveform(duration = range(tList),samplingRate=sr);
-            controlWf.SampleData = repmat(level,nRef,1); % column, like predictKpMod's output
-            controlWf.TimeData = tList;
-            controlWfl = WaveformList("1",waveformOrigin={controlWf},samplingRate=sr);
         end
     end
 end
